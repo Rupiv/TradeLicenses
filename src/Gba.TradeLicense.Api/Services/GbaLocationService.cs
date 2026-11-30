@@ -53,7 +53,7 @@ namespace Gba.TradeLicense.Api.Services
         }
 
         /// <summary>Insert or update the GBA location of a draft (Licence_Master_Temp) application.</summary>
-        public async Task SaveDraftLocationAsync(long tempTradeLicenceId, GbaWard ward, int? loginId)
+        public async Task SaveDraftLocationAsync(long tempTradeLicenceId, GbaWard ward, int? loginId, string source = SourceNewApplication)
         {
             using var db = Db();
             await db.ExecuteAsync(
@@ -64,7 +64,7 @@ namespace Gba.TradeLicense.Api.Services
                   IF @@ROWCOUNT = 0
                       INSERT INTO dbo.Licence_GBALocation (tempTradeLicenceID, corporationID, gbaWardID, source, updatedBy)
                       VALUES (@tempTradeLicenceId, @CorporationID, @GbaWardID, @source, @loginId);",
-                new { tempTradeLicenceId, ward.CorporationID, ward.GbaWardID, loginId, source = SourceNewApplication });
+                new { tempTradeLicenceId, ward.CorporationID, ward.GbaWardID, loginId, source });
         }
 
         /// <summary>After FINAL_SUBMIT: link the draft's location to the new Licence_Master id.</summary>

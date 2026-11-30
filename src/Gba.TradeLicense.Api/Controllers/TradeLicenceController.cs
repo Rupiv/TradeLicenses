@@ -65,39 +65,7 @@ public class TradeLicenceController : ControllerBase
 
         using var db = Db();
 
-        var id = await db.ExecuteScalarAsync<long>(
-            "usp_TradeLicence_CRUD",
-            new
-            {
-                Action = "INSERT",
-                dto.applicantName,
-                dto.doorNumber,
-                dto.floorNumber,
-                dto.address1,
-                dto.address2,
-                dto.address3,
-                dto.pincode,
-                dto.landLineNumber,
-                dto.mobileNumber,
-                dto.emailID,
-                dto.tradeName,
-                dto.zonalClassificationID,
-                dto.mohID,
-                dto.wardID,
-                dto.PropertyID,
-                dto.PIDNumber,
-                dto.khathaNumber,
-                dto.surveyNumber,
-                dto.street,
-                dto.GISNumber,
-                dto.licenceNumber,
-                dto.licenceCommencementDate,
-                dto.licenceStatusID,
-                dto.oldapplicationNumber,
-                dto.newlicenceNumber
-            },
-            commandType: CommandType.StoredProcedure
-        );
+        var id = await LicenceDraftWriter.InsertTradeLicenceAsync(db, dto);
 
         if (gbaWard != null)
             await _gba.SaveDraftLocationAsync(id, gbaWard, LoginId());
@@ -114,7 +82,8 @@ public class TradeLicenceController : ControllerBase
     [HttpGet("user/{userId}/applications")]
     public async Task<IActionResult> GetUserApplications(int userId)
     {
-        if (TraderActsForSomeoneElse(userId))
+        // Traders: only their own list; admin: any trader; other officers: 403 (they use their queues)
+        if (!CallerAccess.MayListApplicationsOf(User, userId))
             return Forbid();
 
         using var con = Db();
@@ -143,7 +112,14 @@ public class TradeLicenceController : ControllerBase
             EmailId = me.EmailID
         };
 
+        // Never rely on the procedure's filter alone: keep only drafts this user owns (same rule as
+        // every per-application check), so another trader's application can never be listed.
+        var ownerMobile = await CallerAccess.OwnerMobileAsync(con, User, userId);
+        var ownedDraftIds = await CallerAccess.OwnedDraftIdsAsync(con,
+            data.Select(x => Convert.ToInt64(x.licenceApplicationID)).Cast<long>(), userId, ownerMobile);
+
         var groupedApplications = data
+            .Where(x => ownedDraftIds.Contains(Convert.ToInt64(x.licenceApplicationID)))
             .GroupBy(x => Convert.ToInt32(x.licenceApplicationID));
 
         foreach (var appGroup in groupedApplications)
@@ -190,7 +166,8 @@ public class TradeLicenceController : ControllerBase
         // mobile number against this user's registered mobile number, so a trader who signs up with
         // their old number can still see their historical applications. Read-only: nothing here is
         // written back, so a false match (an old number since reassigned) only affects this view.
-        if (!string.IsNullOrWhiteSpace(me.MobileNumber))
+        // Legacy match uses the same number as the ownership checks (token claim for the caller).
+        if (!string.IsNullOrWhiteSpace(ownerMobile))
         {
             var existingIds = user.Applications.Select(a => a.LicenceApplicationID).ToHashSet();
 
@@ -203,8 +180,8 @@ public class TradeLicenceController : ControllerBase
                   INNER JOIN dbo.Licence_Master_Temp lmt ON lmt.tradeLicenceID = lat.tradeLicenceID
                   LEFT JOIN dbo.Licence_ApplicationStatus las ON las.licenceApplicationStatusID = lat.licenceApplicationStatusID
                   LEFT JOIN dbo.Licence_CurrentStatus lcs ON lcs.licenceCurrentStatusID = lat.currentStatus
-                  WHERE lat.loginID = -1 AND lmt.mobileNumber = @mobile",
-                new { mobile = me.MobileNumber });
+                  WHERE lat.loginID = -1 AND LTRIM(RTRIM(lmt.mobileNumber)) = @mobile",
+                new { mobile = ownerMobile });
 
             foreach (var row in orphaned)
             {
@@ -239,13 +216,16 @@ public class TradeLicenceController : ControllerBase
                   LEFT JOIN dbo.Master_LicenceProcess mp ON mp.licenceProcessID = la.licenceApplicationStatusID
                   LEFT JOIN dbo.Licence_ApplicationStatus las ON las.licenceApplicationStatusID = la.licenceApplicationStatusID
                   LEFT JOIN dbo.Licence_CurrentStatus lcs ON lcs.licenceCurrentStatusID = la.currentStatus
-                  WHERE la.loginID = -1 AND m.mobileNumber = @mobile",
-                new { mobile = me.MobileNumber });
+                  WHERE la.loginID = -1 AND LTRIM(RTRIM(m.mobileNumber)) = @mobile",
+                new { mobile = ownerMobile });
 
+            // These are Licence_Application ids (a different id space from the drafts above), so they
+            // are flagged and never looked up in Licence_Application_Temp below.
+            var submittedIds = new HashSet<int>();
             foreach (var row in orphanedFinal)
             {
                 int id = Convert.ToInt32(row.licenceApplicationID);
-                if (!existingIds.Add(id)) continue;
+                if (!submittedIds.Add(id)) continue;
 
                 user.Applications.Add(new ApplicationDto
                 {
@@ -258,7 +238,8 @@ public class TradeLicenceController : ControllerBase
                     CurrentStatus = row.CurrentStatusDescription,
                     TradeLicenceID = row.tradeLicenceID != null ? Convert.ToInt32(row.tradeLicenceID) : 0,
                     ApplicantName = row.applicantName,
-                    TradeName = row.tradeName
+                    TradeName = row.tradeName,
+                    IsSubmittedId = true
                 });
             }
         }
@@ -269,7 +250,7 @@ public class TradeLicenceController : ControllerBase
         // Submitted applications move on in Licence_Application (same tradeLicenceID) while the
         // temp row stays APPLIED -> show the real, current status and application number.
         // (After submission tradeLicenceID points to Licence_Master, so names come from there.)
-        var allIds = user.Applications.Select(a => (long)a.LicenceApplicationID).ToList();
+        var allIds = user.Applications.Where(a => !a.IsSubmittedId).Select(a => (long)a.LicenceApplicationID).ToList();
         var finals = (await con.QueryAsync<(long TempId, string? AppNo, string? Status, string? ApplicantName, string? TradeName, int? TradeLicenceId)>(
             @"SELECT t.licenceApplicationID, f.applicationNumber, f.statusName, m.applicantName, m.tradeName, m.tradeLicenceID
               FROM dbo.Licence_Application_Temp t
@@ -279,7 +260,7 @@ public class TradeLicenceController : ControllerBase
                   FROM dbo.Licence_Application la
                   LEFT JOIN dbo.Master_LicenceProcess mp ON mp.licenceProcessID = la.licenceApplicationStatusID
                   LEFT JOIN dbo.Licence_ApplicationStatus las ON las.licenceApplicationStatusID = la.licenceApplicationStatusID
-                  WHERE la.tradeLicenceID = t.tradeLicenceID
+                  WHERE la.tradeLicenceID = t.tradeLicenceID AND la.loginID = t.loginID
                   ORDER BY la.licenceApplicationID DESC
               ) f
               LEFT JOIN dbo.Licence_Master m ON m.tradeLicenceID = t.tradeLicenceID
@@ -292,7 +273,8 @@ public class TradeLicenceController : ControllerBase
             @"SELECT t.licenceApplicationID
               FROM dbo.Licence_Application_Temp t
               WHERE t.loginID = @userId AND t.receiptNumber IS NOT NULL
-                AND NOT EXISTS (SELECT 1 FROM dbo.Licence_Application la WHERE la.tradeLicenceID = t.tradeLicenceID)
+                AND NOT EXISTS (SELECT 1 FROM dbo.Licence_Application la
+                                WHERE la.tradeLicenceID = t.tradeLicenceID AND la.loginID = t.loginID)
                 AND EXISTS (SELECT 1 FROM dbo.Payment_Audit_Log p
                             WHERE p.LicenceApplicationId = t.licenceApplicationID AND p.PaymentStage = 'SUCCESS'
                               AND ISNULL(p.IsActive, 1) = 1)",
@@ -300,6 +282,7 @@ public class TradeLicenceController : ControllerBase
 
         foreach (var app in user.Applications)
         {
+            if (app.IsSubmittedId) continue;
             app.AwaitingSubmission = awaiting.Contains(app.LicenceApplicationID);
             if (!finals.TryGetValue(app.LicenceApplicationID, out var f)) continue;
             if (!string.IsNullOrWhiteSpace(f.Status)) app.ApplicationStatus = f.Status.Trim();
@@ -317,13 +300,18 @@ public class TradeLicenceController : ControllerBase
     [HttpPut("{id}")]
     public async Task<IActionResult> UpdateDraft(long id, [FromBody] TradeLicenceDto dto)
     {
-        var (gbaWard, gbaError) = await ApplyGbaWard(dto);
-        if (gbaError != null)
-            return BadRequest(new { Message = gbaError });
-
         using var db = Db();
         if (await TraderMayNotAccessLicence(db, id))
             return Forbid();
+
+        // Renewal draft: the licence's identity (applicant, trade name, premises address, ward,
+        // licence numbers) is renewed as it is - keep the saved values whatever the browser sends.
+        if (await LicenceRenewalStore.GetByDraftTradeLicenceAsync(db, id) != null)
+            await KeepRenewalIdentityAsync(db, id, dto);
+
+        var (gbaWard, gbaError) = await ApplyGbaWard(dto);
+        if (gbaError != null)
+            return BadRequest(new { Message = gbaError });
 
         await db.ExecuteAsync(
             "usp_TradeLicence_CRUD",
@@ -366,6 +354,42 @@ public class TradeLicenceController : ControllerBase
         return Ok(new { Updated = true });
     }
 
+
+    /// <summary>Overwrites the fields a renewal may not change with the values saved on the draft record.</summary>
+    private static async Task KeepRenewalIdentityAsync(IDbConnection db, long tempTradeLicenceId, TradeLicenceDto dto)
+    {
+        var saved = await db.QueryFirstOrDefaultAsync(
+            "SELECT TOP 1 * FROM dbo.Licence_Master_Temp WHERE tradeLicenceID = @id", new { id = tempTradeLicenceId })
+            as IDictionary<string, object>;
+        if (saved == null) return;
+
+        string? Get(string name) => saved.FirstOrDefault(kv => string.Equals(kv.Key, name, StringComparison.OrdinalIgnoreCase)).Value?.ToString();
+
+        dto.applicantName = Get("applicantName")!;
+        dto.tradeName = Get("tradeName")!;
+        dto.doorNumber = Get("doorNumber")!;
+        if (saved.Keys.Any(k => string.Equals(k, "floorNumber", StringComparison.OrdinalIgnoreCase)))
+            dto.floorNumber = Get("floorNumber")!;
+        dto.address1 = Get("address1")!;
+        dto.address2 = Get("address2")!;
+        dto.address3 = Get("address3")!;
+        dto.pincode = Get("pincode")?.Trim()!;
+        dto.street = Get("street")!;
+        dto.licenceNumber = Get("licenceNumber")!;
+        dto.oldapplicationNumber = Get("oldapplicationNumber")!;
+        dto.newlicenceNumber = Get("newlicenceNumber")!;
+
+        // Ward copied from the licence stays; when the licence had none mapped the trader chooses it
+        try
+        {
+            var savedWard = await db.ExecuteScalarAsync<int?>(
+                "SELECT TOP 1 gbaWardID FROM dbo.Licence_GBALocation WHERE tempTradeLicenceID = @id",
+                new { id = tempTradeLicenceId });
+            if (savedWard != null)
+                dto.gbaWardID = savedWard;
+        }
+        catch (SqlException ex) when (ex.Number == 208) { }
+    }
 
     [HttpGet("{id}")]
     public async Task<IActionResult> GetById(long id)

@@ -185,18 +185,37 @@ namespace Gba.TradeLicense.Api.Controllers
                     return BadRequest(new { Message = "Trade details are not saved for this application. Please add the trade and save again." });
 
                 var hp = await Gba.TradeLicense.Api.Services.PowerHpStore.GetAsync(check, req.LicenceApplicationId);
+
+                // Renewal draft: same fee rule for each year renewed (LicenceRenewalRules.Fee). The
+                // trades must be the licence's own, and the years must still meet today's minimum.
+                var years = 1;
+                var renewal = await Gba.TradeLicense.Api.Services.LicenceRenewalStore.GetByDraftAsync(check, req.LicenceApplicationId);
+                if (renewal != null)
+                {
+                    var sourceSubs = await Gba.TradeLicense.Api.Services.LicenceRenewalStore.SourceTradeSubIdsAsync(check, renewal.SourceLicenceApplicationID);
+                    var draftSubs = await Gba.TradeLicense.Api.Services.LicenceRenewalStore.DraftTradeSubIdsAsync(check, req.LicenceApplicationId);
+                    if (sourceSubs.Count == 0 || !sourceSubs.SequenceEqual(draftSubs))
+                        return BadRequest(new { Message = "A renewal must keep the trades of the licence. To change trades, apply for a new licence." });
+
+                    if (Gba.TradeLicense.Api.Services.LicenceRenewalRules.ValidateYears(renewal.NoOfYears, renewal.SourceValidUpto, DateTime.Today) is string yearsError)
+                        return BadRequest(new { Message = yearsError + " Cancel this renewal and start it again." });
+                    years = renewal.NoOfYears;
+                }
+
                 var amount = decimal.Round(req.Amount, 2);
                 bool amountOk;
                 if (hp != null)
                 {
                     // HP stored with the draft: the amount must be exactly the recomputed fee
-                    amountOk = amount == Gba.TradeLicense.Api.Services.LicenceFeeCalculator.Payable(tradeFees, hp.PowerHP, hp.GeneratorHP);
+                    amountOk = amount == Gba.TradeLicense.Api.Services.LicenceRenewalRules.Fee(
+                        Gba.TradeLicense.Api.Services.LicenceFeeCalculator.Payable(tradeFees, hp.PowerHP, hp.GeneratorHP), years);
                 }
                 else
                 {
                     // Draft saved before HP was stored: the power fee cannot be recomputed, so the
                     // amount must at least cover the trades + 500 (as before this change)
-                    amountOk = amount >= Gba.TradeLicense.Api.Services.LicenceFeeCalculator.MinimumWithoutHp(tradeFees);
+                    amountOk = amount >= Gba.TradeLicense.Api.Services.LicenceRenewalRules.Fee(
+                        Gba.TradeLicense.Api.Services.LicenceFeeCalculator.MinimumWithoutHp(tradeFees), years);
                 }
 
                 if (!amountOk)
