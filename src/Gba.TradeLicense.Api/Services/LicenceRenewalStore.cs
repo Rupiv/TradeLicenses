@@ -184,7 +184,9 @@ namespace Gba.TradeLicense.Api.Services
                     "SELECT tradeSubID FROM dbo.Licence_PowerDetails WHERE licenceApplicationID = @id AND tradeSubID IS NOT NULL",
                     new { id = sourceLicenceApplicationId })).ToList();
             }
-            return subs.OrderBy(x => x).ToList(); // every row: the same trade twice is charged twice
+            // Distinct: the form and the trade procedure treat a trade once (the procedure repeats rows
+            // because Trade_SubCategory has duplicate ids), so a renewal compares trade sets.
+            return subs.Distinct().OrderBy(x => x).ToList();
         }
 
         /// <summary>Trade sub-categories currently saved on a draft (same procedure the payment fee uses).</summary>
@@ -202,7 +204,7 @@ namespace Gba.TradeLicense.Api.Services
                 if (key != null && dict[key] != null && int.TryParse(dict[key].ToString(), out var sub))
                     subs.Add(sub);
             }
-            return subs.OrderBy(x => x).ToList();
+            return subs.Distinct().OrderBy(x => x).ToList();
         }
     }
 }
