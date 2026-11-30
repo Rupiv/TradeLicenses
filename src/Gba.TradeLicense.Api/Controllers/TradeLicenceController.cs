@@ -490,6 +490,13 @@ public class TradeLicenceController : ControllerBase
         if (paid == 0)
             return BadRequest(new { Submitted = false, Error = "Payment for this application is not completed yet." });
 
+        // If the trade is already in Licence_Master (a previous submit moved it),
+        // skip the SP and return success so the auto-submission chain continues.
+        var alreadyInMaster = await db.ExecuteScalarAsync<int>(
+            "SELECT COUNT(1) FROM dbo.Licence_Master WHERE tradeLicenceID = @id", new { id }) > 0;
+        if (alreadyInMaster)
+            return Ok(new { Submitted = true, TradeLicenceID = id });
+
         try
         {
             var result = await db.QueryFirstOrDefaultAsync<dynamic>(
@@ -503,8 +510,15 @@ public class TradeLicenceController : ControllerBase
             );
 
             // Draft moved to Licence_Master under a new id: carry its GBA ward across
+            // and repoint the temp application so FINAL_SUBMIT finds the master record
             if (result?.tradeLicenceID != null)
-                await _gba.PromoteDraftAsync(id, Convert.ToInt64(result.tradeLicenceID));
+            {
+                var newMasterId = Convert.ToInt64(result.tradeLicenceID);
+                await db.ExecuteAsync(
+                    "UPDATE dbo.Licence_Application_Temp SET tradeLicenceID = @newId WHERE tradeLicenceID = @oldId",
+                    new { newId = newMasterId, oldId = id });
+                await _gba.PromoteDraftAsync(id, newMasterId);
+            }
 
             return Ok(new
             {

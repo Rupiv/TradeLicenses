@@ -249,6 +249,23 @@ public class LicenceApplicationController : ControllerBase
         if (!await CallerAccess.HasVerifiedPaymentAsync(db, id))
             return BadRequest(new { Message = "Payment for this application is not completed yet." });
 
+        // The SP throws when the receipt is already set (idempotency guard).
+        // PaymentController.PaymentSuccess sets it before the redirect, so this
+        // second call from the frontend payment-success page will always hit that
+        // guard.  Return the existing receipt instead of surfacing the error.
+        var existing = await db.QueryFirstOrDefaultAsync<dynamic>(
+            "SELECT receiptNumber, receiptSecurityCode FROM dbo.Licence_Application_Temp WHERE licenceApplicationID = @id AND receiptNumber IS NOT NULL",
+            new { id });
+        if (existing != null)
+        {
+            return Ok(new
+            {
+                PaymentSuccess = true,
+                ReceiptNumber = (string)existing.receiptNumber,
+                ReceiptSecurityCode = (string)existing.receiptSecurityCode
+            });
+        }
+
         var result = await db.QuerySingleAsync<dynamic>(
             "usp_LicenceApplication_CRUD",
             new
