@@ -595,7 +595,7 @@ namespace Gba.TradeLicense.Api.Controllers
                 return Forbid();
 
             var audit = await db.QueryFirstOrDefaultAsync<dynamic>(
-                @"SELECT TOP 1 TxnId, CorporationId, Amount, PaymentStage AS paymentStatus, CreatedOn AS createdAt
+                @"SELECT TOP 1 TxnId AS txnId, CorporationId AS corporationId, Amount AS amount, PaymentStage AS paymentStatus, CreatedOn AS createdAt
                   FROM dbo.Payment_Audit_Log
                   WHERE LicenceApplicationId = @id AND ISNULL(IsActive, 1) = 1
                   ORDER BY CreatedOn DESC",
