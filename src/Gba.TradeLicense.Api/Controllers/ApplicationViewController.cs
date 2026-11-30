@@ -549,7 +549,13 @@ namespace Gba.TradeLicense.Api.Controllers
                         commandType: CommandType.StoredProcedure);
 
                     if (copied?.tradeLicenceID != null)
-                        await _gba.PromoteDraftAsync(temp.TradeLicenceID, Convert.ToInt64(copied.tradeLicenceID));
+                    {
+                        var newMasterId = Convert.ToInt64(copied.tradeLicenceID);
+                        await db.ExecuteAsync(
+                            "UPDATE dbo.Licence_Application_Temp SET tradeLicenceID = @newId WHERE tradeLicenceID = @oldId",
+                            new { newId = newMasterId, oldId = temp.TradeLicenceID });
+                        await _gba.PromoteDraftAsync(temp.TradeLicenceID, newMasterId);
+                    }
                 }
                 catch (SqlException ex)
                 {

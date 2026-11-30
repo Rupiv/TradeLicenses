@@ -302,6 +302,21 @@ namespace Gba.TradeLicense.Infrastructure.Services.PaymentGateway
             return await response.Content.ReadAsStringAsync();
         }
 
+        // Form-encoded V2.1 request used by the read-only payment status check.
+        public async Task<string> CheckTransactionV21Async(string txnId)
+        {
+            string id = txnId.Trim();
+            string hash = Easebuzz_Generatehash512(Key + "|" + id + "|" + salt).ToLower();
+            using var content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["key"] = Key,
+                ["txnid"] = id,
+                ["hash"] = hash
+            });
+            using var response = await _http.PostAsync(getDashboardURL() + "/transaction/v2.1/retrieve", content);
+            response.EnsureSuccessStatusCode();
+            return await response.Content.ReadAsStringAsync();
+        }
         // Reads the transaction status ("success", "failure", "userCancelled", ...) from a v2.1 response.
         // Returns null when the response does not contain a transaction.
         public static string? ReadTransactionStatus(string v21Response)

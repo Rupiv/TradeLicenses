@@ -1,4 +1,4 @@
-﻿using Dapper;
+using Dapper;
 using Gba.TradeLicense.Domain.Entities;
 using Gba.TradeLicense.Infrastructure.Security;
 using Gba.TradeLicense.Infrastructure.Services.PaymentGateway;
@@ -141,9 +141,11 @@ namespace Gba.TradeLicense.Api.Controllers
         }
 
         private IActionResult RedirectToFailed(string txnid, string error)
-            => Redirect($"{FrontendBaseUrl()}/trader/payment-failed" +
-                        $"?txnid={Uri.EscapeDataString(txnid ?? string.Empty)}" +
-                        $"&error={Uri.EscapeDataString(error ?? string.Empty)}");
+            => new RedirectResult(
+                $"{FrontendBaseUrl()}/trader/payment-failed" +
+                $"?txnid={Uri.EscapeDataString(txnid ?? string.Empty)}" +
+                $"&error={Uri.EscapeDataString(error ?? string.Empty)}",
+                permanent: false, preserveMethod: false);
 
         [HttpPost("initiate")]
         public async Task<IActionResult> InitiatePayment([FromBody] InitiatePaymentDto req)
@@ -235,7 +237,7 @@ namespace Gba.TradeLicense.Api.Controllers
                 req.Phone,
                 "Trade Licence Fee",
                 GatewayReturnUrl("Easebuzz:SuccessUrl"),
-                GatewayReturnUrl("Easebuzz:FailureUrl"),
+                GatewayReturnUrl("Easebuzz:SuccessUrl"),
                 txnid,
                 req.CorporationId.ToString(),        // udf1
                 req.LicenceApplicationId.ToString()  // udf2
@@ -565,12 +567,12 @@ namespace Gba.TradeLicense.Api.Controllers
                 var iv = Convert.ToBase64String(aes.IV);
 
                 // 🔐 FINAL REDIRECT (encrypted only)
-                return Redirect(
+                return new RedirectResult(
                     $"{FrontendBaseUrl()}/trader/payment-success" +
                     $"?data={Uri.EscapeDataString(encryptedData)}" +
                     $"&key={Uri.EscapeDataString(encryptedKey)}" +
-                    $"&iv={Uri.EscapeDataString(iv)}"
-                );
+                    $"&iv={Uri.EscapeDataString(iv)}",
+                    permanent: false, preserveMethod: false);
             }
             catch (Exception ex)
             {
@@ -578,6 +580,71 @@ namespace Gba.TradeLicense.Api.Controllers
                 return RedirectToFailed(txnid, "Payment received but could not be processed. Please contact support with this Transaction ID.");
             }
         }
+        /* =========================================================
+           TRADER: CHECK PAYMENT STATUS
+           Traders check status of their own payment by licenceApplicationId.
+           Looks up txnid from Payment_Audit_Log, calls Easebuzz Transaction API v2.1.
+        ========================================================= */
+        [HttpGet("check-status/{licenceApplicationId:long}")]
+        public async Task<IActionResult> CheckPaymentStatus(long licenceApplicationId)
+        {
+            await using var db = new SqlConnection(_connectionString);
+            await db.OpenAsync();
+
+            if (!await Services.CallerAccess.MayAccessApplicationAsync(db, User, licenceApplicationId, Services.ApplicationIdKind.Draft))
+                return Forbid();
+
+            var audit = await db.QueryFirstOrDefaultAsync<dynamic>(
+                @"SELECT TOP 1 TxnId, CorporationId, Amount, PaymentStage AS paymentStatus, CreatedOn AS createdAt
+                  FROM dbo.Payment_Audit_Log
+                  WHERE LicenceApplicationId = @id AND ISNULL(IsActive, 1) = 1
+                  ORDER BY CreatedOn DESC",
+                new { id = licenceApplicationId });
+
+            if (audit == null)
+                return NotFound(new { Message = "No payment record found for this application." });
+
+            string txnId = (string)audit.txnId;
+            int corpId = (int)audit.corporationId;
+            string localStatus = (string)(audit.paymentStatus ?? "UNKNOWN");
+
+            var cfg = GetGatewayConfig(corpId);
+            var easebuzz = new Easebuzz(cfg.Salt, cfg.Key, cfg.Env);
+
+            try
+            {
+                string response = await easebuzz.CheckTransactionV21Async(txnId);
+                var json = JObject.Parse(response);
+
+                var gatewayStatus = "unknown";
+                if (json["msg"] is JArray arr && arr.Count > 0)
+                    gatewayStatus = arr[0]?["status"]?.ToString() ?? "unknown";
+
+                return Ok(new
+                {
+                    TxnId = txnId,
+                    LocalStatus = localStatus,
+                    GatewayStatus = gatewayStatus,
+                    Amount = (decimal)audit.amount,
+                    PaidAt = (DateTime)audit.createdAt,
+                    GatewayResponse = json
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to retrieve payment status from gateway for txnid {TxnId}", txnId);
+                return Ok(new
+                {
+                    TxnId = txnId,
+                    LocalStatus = localStatus,
+                    GatewayStatus = "unavailable",
+                    Amount = (decimal)audit.amount,
+                    PaidAt = (DateTime)audit.createdAt,
+                    Error = "Could not reach payment gateway. Local status shown."
+                });
+            }
+        }
+
         [HttpGet("decrypt-payment")]
         public IActionResult DecryptPayment(string data, string key, string iv)
         {
