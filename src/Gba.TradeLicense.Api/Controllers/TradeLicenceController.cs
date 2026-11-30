@@ -479,6 +479,32 @@ public class TradeLicenceController : ControllerBase
         if (await TraderMayNotAccessLicence(db, id))
             return Forbid();
 
+        // Retry after an earlier attempt already submitted this draft record: the record has left
+        // Licence_Master_Temp and its GBA location records the Licence_Master id it became. Return that
+        // id so the payment-success chain continues. (Never look the draft id up in Licence_Master:
+        // that is a separate id sequence and the same number can be another trader's licence.)
+        if (await db.ExecuteScalarAsync<int>(
+                "SELECT COUNT(1) FROM dbo.Licence_Master_Temp WHERE tradeLicenceID = @id", new { id }) == 0)
+        {
+            long? promotedTo = null;
+            try
+            {
+                promotedTo = await db.ExecuteScalarAsync<long?>(
+                    @"SELECT TOP 1 CAST(tradeLicenceID AS BIGINT) FROM dbo.Licence_GBALocation
+                      WHERE tempTradeLicenceID = @id AND tradeLicenceID IS NOT NULL",
+                    new { id });
+            }
+            catch (SqlException ex) when (ex.Number == 208) { }
+
+            if (promotedTo != null)
+                return Ok(new { Submitted = true, AlreadySubmitted = true, TradeLicenceID = promotedTo });
+            return NotFound(new
+            {
+                Submitted = false,
+                Error = "This licence draft was not found. If you have already paid, open the application from your dashboard and use Complete Submission."
+            });
+        }
+
         // Payment-before-submission: the draft application of this licence must have a
         // gateway-verified payment (logged by payment/payment-success) before it is submitted.
         var paid = await db.ExecuteScalarAsync<int>(
@@ -489,13 +515,6 @@ public class TradeLicenceController : ControllerBase
             new { id });
         if (paid == 0)
             return BadRequest(new { Submitted = false, Error = "Payment for this application is not completed yet." });
-
-        // If the trade is already in Licence_Master (a previous submit moved it),
-        // skip the SP and return success so the auto-submission chain continues.
-        var alreadyInMaster = await db.ExecuteScalarAsync<int>(
-            "SELECT COUNT(1) FROM dbo.Licence_Master WHERE tradeLicenceID = @id", new { id }) > 0;
-        if (alreadyInMaster)
-            return Ok(new { Submitted = true, TradeLicenceID = id });
 
         try
         {

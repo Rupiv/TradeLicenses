@@ -321,45 +321,48 @@ namespace Gba.TradeLicense.Api.Controllers
             };
 
             var tempTradeLicenceId = await LicenceDraftWriter.InsertTradeLicenceAsync(db, tradeLicence);
-            await LicenceOwnerStore.RecordAsync(db, tempTradeLicenceId, me);
-            if (ward != null)
-                await _gba.SaveDraftLocationAsync(tempTradeLicenceId, ward, (int)me, GbaLocationService.SourceRenewal);
-
-            var hp = source.SourceDraftId is long sd ? await PowerHpStore.GetAsync(db, sd) : null;
-
-            var header = new LicenceApplicationUpsertDto(
-                LicenceApplicationID: null,
-                NewApplicationNumber: null,
-                FinanicalYearID: 0, // same as the New Application form
-                TradeTypeID: Int(app, "tradeTypeID") ?? 0,
-                BescomRRNumber: Str(app, "bescomRRNumber"),
-                GSTNumber: Str(app, "GSTNumber"),
-                PANNumber: Str(app, "PANNumber"),
-                LicenceFromDate: renewalFrom,
-                LicenceToDate: renewalTo,
-                LicenceApplicationStatusID: LicenceRenewalRules.StatusDraft,
-                CurrentStatus: 1,
-                TradeLicenceID: tempTradeLicenceId,
-                MohID: tradeLicence.mohID ?? 0,
-                LoginID: (int)me,
-                EntryOriginLoginID: (int)me,
-                InspectingOfficerID: null,
-                LicenseType: LicenceRenewalRules.LicenseTypeRenewal,
-                ApplicantRepersenting: Int(app, "ApplicantRepersenting") ?? 0,
-                JathaStatus: "",
-                DocsSubmitted: false,
-                ChallanNo: "",
-                NoOfYearsApplied: years,
-                PowerHP: hp?.PowerHP,
-                GeneratorHP: hp?.GeneratorHP,
-                IsParkingAreaProvided: Bool(app, "IsParkingAreaProvided"));
-
-            var draftId = await LicenceDraftWriter.InsertApplicationDraftAsync(db, header);
-            if (draftId <= 0)
-                throw new InvalidOperationException("Draft was not created.");
-
+            if (tempTradeLicenceId <= 0)
+                throw new InvalidOperationException("Licence record was not created.");
+            long draftId = 0;
             try
             {
+                await LicenceOwnerStore.RecordAsync(db, tempTradeLicenceId, me);
+                if (ward != null)
+                    await _gba.SaveDraftLocationAsync(tempTradeLicenceId, ward, (int)me, GbaLocationService.SourceRenewal);
+
+                var hp = source.SourceDraftId is long sd ? await PowerHpStore.GetAsync(db, sd) : null;
+
+                var header = new LicenceApplicationUpsertDto(
+                    LicenceApplicationID: null,
+                    NewApplicationNumber: null,
+                    FinanicalYearID: 0, // same as the New Application form
+                    TradeTypeID: Int(app, "tradeTypeID") ?? 0,
+                    BescomRRNumber: Str(app, "bescomRRNumber"),
+                    GSTNumber: Str(app, "GSTNumber"),
+                    PANNumber: Str(app, "PANNumber"),
+                    LicenceFromDate: renewalFrom,
+                    LicenceToDate: renewalTo,
+                    LicenceApplicationStatusID: LicenceRenewalRules.StatusDraft,
+                    CurrentStatus: 1,
+                    TradeLicenceID: tempTradeLicenceId,
+                    MohID: tradeLicence.mohID ?? 0,
+                    LoginID: (int)me,
+                    EntryOriginLoginID: (int)me,
+                    InspectingOfficerID: null,
+                    LicenseType: LicenceRenewalRules.LicenseTypeRenewal,
+                    ApplicantRepersenting: Int(app, "ApplicantRepersenting") ?? 0,
+                    JathaStatus: "",
+                    DocsSubmitted: false,
+                    ChallanNo: "",
+                    NoOfYearsApplied: years,
+                    PowerHP: hp?.PowerHP,
+                    GeneratorHP: hp?.GeneratorHP,
+                    IsParkingAreaProvided: Bool(app, "IsParkingAreaProvided"));
+
+                draftId = await LicenceDraftWriter.InsertApplicationDraftAsync(db, header);
+                if (draftId <= 0)
+                    throw new InvalidOperationException("Draft was not created.");
+
                 // Always store HP so the payment is checked against the exact fee (not a minimum)
                 await PowerHpStore.SaveAsync(db, draftId, hp?.PowerHP ?? 0m, hp?.GeneratorHP ?? 0m, me);
 
@@ -415,20 +418,41 @@ namespace Gba.TradeLicense.Api.Controllers
             }
             catch
             {
-                try
-                {
-                    await db.ExecuteAsync("usp_LicenceApplication_CRUD",
-                        new { Action = "DELETE_TEMP", LicenceApplicationID = draftId },
-                        commandType: CommandType.StoredProcedure);
-                }
-                catch (Exception cleanup)
-                {
-                    _logger.LogError(cleanup, "Could not remove half-created renewal draft {DraftId}", draftId);
-                }
+                await RemoveHalfCreatedRenewalAsync(db, tempTradeLicenceId, draftId);
                 throw;
             }
 
             return draftId;
+        }
+
+        /// <summary>
+        /// Undo a renewal start that failed part-way: the application draft (with its trades, location
+        /// and HP), the draft licence record, its GBA location and its owner row. Each step is attempted
+        /// even if an earlier one fails; failures are logged, never thrown over the original error.
+        /// </summary>
+        private async Task RemoveHalfCreatedRenewalAsync(SqlConnection db, long tempTradeLicenceId, long draftId)
+        {
+            async Task Try(string what, Func<Task> step)
+            {
+                try { await step(); }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Renewal cleanup: could not remove {What} (licence record {TempId}, draft {DraftId})",
+                        what, tempTradeLicenceId, draftId);
+                }
+            }
+
+            if (draftId > 0)
+                await Try("application draft", () => db.ExecuteAsync("usp_LicenceApplication_CRUD",
+                    new { Action = "DELETE_TEMP", LicenceApplicationID = draftId }, commandType: CommandType.StoredProcedure));
+            await Try("GBA location", () => db.ExecuteAsync(
+                "IF OBJECT_ID('dbo.Licence_GBALocation', 'U') IS NOT NULL DELETE FROM dbo.Licence_GBALocation WHERE tempTradeLicenceID = @id AND tradeLicenceID IS NULL",
+                new { id = tempTradeLicenceId }));
+            await Try("licence record", () => db.ExecuteAsync("usp_TradeLicence_CRUD",
+                new { Action = "DELETE_TEMP", tradeLicenceID = tempTradeLicenceId }, commandType: CommandType.StoredProcedure));
+            await Try("owner row", () => db.ExecuteAsync(
+                "IF OBJECT_ID('dbo.Licence_Master_Temp_Owner', 'U') IS NOT NULL DELETE FROM dbo.Licence_Master_Temp_Owner WHERE tradeLicenceID = @id",
+                new { id = tempTradeLicenceId }));
         }
 
         // =====================================================================
