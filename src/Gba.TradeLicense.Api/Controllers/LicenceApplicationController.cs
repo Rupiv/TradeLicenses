@@ -34,6 +34,9 @@ public class LicenceApplicationController : ControllerBase
     private bool TraderActsForSomeoneElse(long loginId)
         => CallerAccess.IsTrader(User) && CallerAccess.CallerId(User) != loginId;
 
+    private static bool IsRenewalLabel(string? licenseType)
+        => string.Equals(licenseType?.Trim(), LicenceRenewalRules.LicenseTypeRenewal, StringComparison.OrdinalIgnoreCase);
+
     private static string? InvalidHp(LicenceApplicationUpsertDto dto)
         => LicenceFeeCalculator.ValidateHp(dto.PowerHP, "Seeking Power Licence (HP)")
            ?? LicenceFeeCalculator.ValidateHp(dto.GeneratorHP, "Installed Generator (HP)");
@@ -51,6 +54,9 @@ public class LicenceApplicationController : ControllerBase
             return Forbid();
         if (InvalidHp(dto) is string hpError)
             return BadRequest(new { Message = hpError });
+        // Renewal drafts are created only by LicenceRenewalController (linked to the licence renewed)
+        if (IsRenewalLabel(dto.LicenseType))
+            dto = dto with { LicenseType = "" };
 
         using var db = CreateConnection();
 
@@ -59,40 +65,7 @@ public class LicenceApplicationController : ControllerBase
         if (dto.TradeLicenceID > 0 && !await CallerAccess.MayAccessLicenceAsync(db, User, dto.TradeLicenceID))
             return Forbid();
 
-        var id = await db.ExecuteScalarAsync<long>(
-            "usp_LicenceApplication_CRUD",
-            new
-            {
-                Action = "INSERT",
-
-                dto.FinanicalYearID,
-                dto.TradeTypeID,
-
-                BescomRRNumber = dto.BescomRRNumber ?? "",
-                GSTNumber = dto.GSTNumber ?? "",
-                PANNumber = dto.PANNumber ?? "",
-
-
-                dto.LicenceFromDate,
-                dto.LicenceToDate,
-
-                dto.TradeLicenceID,
-                dto.MohID,
-
-                dto.LoginID,
-                dto.EntryOriginLoginID,
-                dto.InspectingOfficerID,
-
-                LicenseType = dto.LicenseType ?? "",
-                dto.ApplicantRepersenting,
-                JathaStatus = dto.JathaStatus ?? "",
-                dto.DocsSubmitted,
-                ChallanNo = dto.ChallanNo ?? "",
-                dto.NoOfYearsApplied,
-                dto.IsParkingAreaProvided
-            },
-            commandType: CommandType.StoredProcedure
-        );
+        var id = await LicenceDraftWriter.InsertApplicationDraftAsync(db, dto);
 
         await PowerHpStore.SaveAsync(db, id, dto.PowerHP, dto.GeneratorHP, CallerAccess.CallerId(User));
 
@@ -112,6 +85,31 @@ public class LicenceApplicationController : ControllerBase
         using var db = CreateConnection();
         if (await TraderMayNotAccess(db, id, ApplicationIdKind.Draft))
             return Forbid();
+
+        // Renewal draft: the renewed period, years and trade type are fixed by the renewal (server
+        // values, whatever the browser sends). Any other draft cannot call itself a renewal.
+        var renewal = await LicenceRenewalStore.GetByDraftAsync(db, id);
+        if (renewal != null)
+        {
+            var sourceTradeType = await db.ExecuteScalarAsync<int?>(
+                "SELECT tradeTypeID FROM dbo.Licence_Application WHERE licenceApplicationID = @sourceId",
+                new { sourceId = renewal.SourceLicenceApplicationID });
+            dto = dto with
+            {
+                // load may be declared higher than the licence's recorded load, never lower (fee floor)
+                PowerHP = Math.Max(dto.PowerHP ?? renewal.SourcePowerHP, renewal.SourcePowerHP),
+                GeneratorHP = Math.Max(dto.GeneratorHP ?? renewal.SourceGeneratorHP, renewal.SourceGeneratorHP),
+                LicenseType = LicenceRenewalRules.LicenseTypeRenewal,
+                NoOfYearsApplied = renewal.NoOfYears,
+                LicenceFromDate = renewal.RenewalFrom,
+                LicenceToDate = renewal.RenewalTo,
+                TradeTypeID = sourceTradeType ?? dto.TradeTypeID
+            };
+        }
+        else if (IsRenewalLabel(dto.LicenseType))
+        {
+            dto = dto with { LicenseType = "" };
+        }
 
         db.Open();
         using var transaction = db.BeginTransaction();
@@ -169,7 +167,7 @@ public class LicenceApplicationController : ControllerBase
     public async Task<IActionResult> GetById(long id, CancellationToken ct)
     {
         using var db = CreateConnection();
-        if (await TraderMayNotAccess(db, id))
+        if (!await CallerAccess.MayAccessEitherKindAsync(db, User, id))
             return Forbid();
 
         var result = await db.QueryFirstOrDefaultAsync<dynamic>(
@@ -328,7 +326,12 @@ public class LicenceApplicationController : ControllerBase
 
         // 📩 APP_RECEIVED SMS (only on the first successful submit, not on "already submitted")
         if (result.Submitted)
+        {
             await _smsNotifier.ApplicationReceivedAsync(id, result.ApplicationNumber);
+            // Renewal: the verified payment issues the 90-day provisional licence (LicenceRenewalRules)
+            if (await LicenceRenewalStore.GetByDraftAsync(db, id) != null)
+                await _smsNotifier.ProvisionalIssuedAsync(id, result.ApplicationNumber);
+        }
 
         // return exactly what SQL sends
         return Ok(result);
@@ -337,144 +340,115 @@ public class LicenceApplicationController : ControllerBase
 
 
 
+    // ================= MY APPLICATIONS (PAGINATED) =================
+    // The signed-in trader's submitted applications. The owner comes from the token only.
+    [HttpGet("mine")]
+    public async Task<IActionResult> GetMine(
+        [FromQuery] int pageNumber = 1,
+        [FromQuery] int pageSize = 10,
+        [FromQuery] string? search = null,
+        CancellationToken ct = default)
+    {
+        if (!CallerAccess.IsTrader(User) || CallerAccess.CallerId(User) is not long me)
+            return Forbid();
+        return await ListOwnedAsync(me, pageNumber, pageSize, search, ct);
+    }
+
     // ================= GET BY LOGIN (PAGINATED) =================
-    // ================= GET BY LOGIN (PAGINATED) =================
+    // Kept for existing clients. Traders: only their own id; admin: any trader; other officers: 403.
     [HttpGet("by-login/{loginId:int}")]
     public async Task<IActionResult> GetByLogin(
      int loginId,
      [FromQuery] int pageNumber = 1,
      [FromQuery] int pageSize = 10,
+     [FromQuery] string? search = null,
      CancellationToken ct = default)
     {
-        if (TraderActsForSomeoneElse(loginId))
+        if (!CallerAccess.MayListApplicationsOf(User, loginId))
             return Forbid();
+        return await ListOwnedAsync(loginId, pageNumber, pageSize, search, ct);
+    }
 
+    /// <summary>
+    /// Submitted applications owned by <paramref name="ownerId"/>, filtered in SQL with the same
+    /// ownership rule every per-application check uses (CallerAccess.OwnedSubmittedWhere).
+    /// Replaces usp_LicenceApplication_GetByLogin_Paged, whose own filter returned other traders'
+    /// applications.
+    /// </summary>
+    private async Task<IActionResult> ListOwnedAsync(long ownerId, int pageNumber, int pageSize, string? search, CancellationToken ct)
+    {
         if (pageNumber < 1) pageNumber = 1;
         if (pageSize <= 0) pageSize = 10;
         if (pageSize > 100) pageSize = 100;
+        search = (search ?? string.Empty).Trim();
+        if (search.Length > 100) search = search[..100];
 
         using var db = CreateConnection();
+        var mobile = await CallerAccess.OwnerMobileAsync(db, User, ownerId);
 
-        var rows = (await db.QueryAsync(
-            "usp_LicenceApplication_GetByLogin_Paged",
+        var rows = (await db.QueryAsync(new CommandDefinition(
+            $@"SELECT COUNT(1) OVER () AS TotalRecords,
+                      la.licenceApplicationID, la.applicationNumber, la.applicationSubmitDate,
+                      la.tradeLicenceID, la.licenceFromDate, la.NoOfYearsApplied,
+                      la.licenceApplicationStatusID, la.receiptNumber, la.receiptDate,
+                      COALESCE(mp.licenceProcessName, las.licenceApplicationStatusName) AS licenceApplicationStatusName,
+                      lcs.statusDecription AS currentStatusDescription,
+                      m.applicantName, m.tradeName, m.doorNumber, m.address1, m.address2, m.address3,
+                      m.pincode, m.licenceNumber
+               FROM dbo.Licence_Application la
+               LEFT JOIN dbo.Licence_Master m ON m.tradeLicenceID = la.tradeLicenceID
+               LEFT JOIN dbo.Master_LicenceProcess mp ON mp.licenceProcessID = la.licenceApplicationStatusID
+               LEFT JOIN dbo.Licence_ApplicationStatus las ON las.licenceApplicationStatusID = la.licenceApplicationStatusID
+               LEFT JOIN dbo.Licence_CurrentStatus lcs ON lcs.licenceCurrentStatusID = la.currentStatus
+               WHERE {CallerAccess.OwnedSubmittedWhere}
+                 AND (@search = ''
+                      OR la.applicationNumber LIKE @like
+                      OR m.tradeName LIKE @like
+                      OR CAST(la.licenceApplicationID AS VARCHAR(20)) = @search
+                      OR CAST(la.tradeLicenceID AS VARCHAR(20)) = @search)
+               ORDER BY la.applicationSubmitDate DESC, la.licenceApplicationID DESC
+               OFFSET @skip ROWS FETCH NEXT @take ROWS ONLY",
             new
             {
-                UserID = loginId,
-                PageNumber = pageNumber,
-                PageSize = pageSize
+                ownerId,
+                mobile,
+                search,
+                like = "%" + search.Replace("[", "[[]").Replace("%", "[%]").Replace("_", "[_]") + "%",
+                skip = (pageNumber - 1) * pageSize,
+                take = pageSize
             },
-            commandType: CommandType.StoredProcedure
-        )).ToList();
+            cancellationToken: ct))).ToList();
 
-        if (!rows.Any())
+        int totalRecords = rows.Count > 0 ? Convert.ToInt32(rows[0].TotalRecords) : 0;
+        var data = rows.Select(r => new
         {
-            return Ok(new
-            {
-                TotalRecords = 0,
-                PageNumber = pageNumber,
-                PageSize = pageSize,
-                Data = new List<object>()
-            });
-        }
-
-        int totalRecords = (int)rows.First().TotalRecords;
-
-        var groupedData = rows
-            .GroupBy(r => (long)r.licenceApplicationID)
-            .Select(g =>
-            {
-                var first = g.First();
-
-                return new
-                {
-                    // ================= USER DETAILS =================
-                    first.UserID,
-                    first.FullName,
-                    first.UserMobile,
-                    first.UserEmail,
-                    first.UserCreatedDate,
-
-                    // ================= APPLICATION DETAILS =================
-                    first.licenceApplicationID,
-                    first.applicationNumber,
-                    first.finanicalYearID,
-                    first.tradeTypeID,
-                    first.bescomRRNumber,
-                    first.GSTNumber,
-                    first.PANNumber,
-                    first.applicationSubmitDate,
-                    first.applicationEntryDate,
-                    first.acknowledgementNumber,
-                    first.acknowledgementDate,
-                    first.receiptNumber,
-                    first.receiptDate,
-                    first.licenceFromDate,
-                    first.licenceToDate,
-                    first.NoOfYearsApplied,
-                    first.docsSubmitted,
-                    first.jathaStatus,
-                    first.ChallanNo,
-                    first.ApplicationIsActive,
-
-                    // ================= STATUS =================
-                    first.licenceApplicationStatusName,
-                    first.CurrentStatusDescription,
-                    first.licenceStatusName,
-
-                    // ================= LICENCE MASTER =================
-                    first.tradeLicenceID,
-                    first.applicantName,
-                    first.tradeName,
-                    first.doorNumber,
-                    first.address1,
-                    first.address2,
-                    first.address3,
-                    first.pincode,
-                    first.ApplicantMobile,
-                    first.ApplicantEmail,
-                    first.licenceNumber,
-                    first.licenceCommencementDate,
-
-                    // ================= MOH =================
-                    first.mohcd,
-                    first.mohname,
-                    first.mohshortname,
-                    first.MohAddress,
-
-                    // ================= GEO =================
-                    first.Latitude,
-                    first.Longitude,
-                    first.RoadID,
-                    first.RoadWidthMtrs,
-                    first.RoadCategoryCode,
-                    first.RoadCategory,
-                    first.GeoConfirmed,
-
-                    // ================= DOCUMENTS =================
-                    Documents = g
-                        .Where(d => d.ApplicationDocumentID != null)
-                        .GroupBy(d => d.ApplicationDocumentID)
-                        .Select(d => new
-                        {
-                            ApplicationDocumentID = d.First().ApplicationDocumentID,
-                            documentName = d.First().documentName,
-                            FileName = d.First().FileName,
-                            FilePath = SafePaths.ToPublic(d.First().FilePath),
-                            FileExtension = d.First().FileExtension,
-                            FileSizeKB = d.First().FileSizeKB,
-                            DocumentIsActive = d.First().DocumentIsActive
-                        })
-                        .ToList()
-                };
-            })
-            .ToList();
+            r.licenceApplicationID,
+            r.applicationNumber,
+            r.applicationSubmitDate,
+            r.tradeLicenceID,
+            r.licenceFromDate,
+            r.NoOfYearsApplied,
+            r.licenceApplicationStatusID,
+            r.receiptNumber,
+            r.receiptDate,
+            r.licenceApplicationStatusName,
+            r.currentStatusDescription,
+            r.applicantName,
+            r.tradeName,
+            r.doorNumber,
+            r.address1,
+            r.address2,
+            r.address3,
+            r.pincode,
+            r.licenceNumber
+        }).ToList();
 
         return Ok(new
         {
             TotalRecords = totalRecords,
             PageNumber = pageNumber,
             PageSize = pageSize,
-            Data = groupedData
+            Data = data
         });
     }
 
@@ -485,7 +459,7 @@ public class LicenceApplicationController : ControllerBase
         [FromQuery] int pageNumber = 1,
         [FromQuery] int pageSize = 10)
     {
-        if (TraderActsForSomeoneElse(loginId))
+        if (!CallerAccess.MayListApplicationsOf(User, loginId))
             return Forbid();
 
         using var db = CreateConnection();
@@ -503,6 +477,15 @@ public class LicenceApplicationController : ControllerBase
 
         var totalRecords = await multi.ReadFirstAsync<int>();
         var data = (await multi.ReadAsync()).ToList();
+
+        // Never rely on the procedure's filter alone: drop any draft this owner does not own.
+        var owned = await CallerAccess.OwnedDraftIdsAsync(db,
+            data.Select(r => Convert.ToInt64(((IDictionary<string, object>)r)
+                .FirstOrDefault(kv => string.Equals(kv.Key, "licenceApplicationID", StringComparison.OrdinalIgnoreCase)).Value ?? 0)),
+            loginId, await CallerAccess.OwnerMobileAsync(db, User, loginId));
+        var removed = data.RemoveAll(r => !owned.Contains(Convert.ToInt64(((IDictionary<string, object>)r)
+            .FirstOrDefault(kv => string.Equals(kv.Key, "licenceApplicationID", StringComparison.OrdinalIgnoreCase)).Value ?? 0)));
+        if (removed > 0) totalRecords = Math.Max(0, totalRecords - removed);
 
         return Ok(new
         {
@@ -550,7 +533,7 @@ public class LicenceApplicationController : ControllerBase
     public async Task<IActionResult> GetCurrentStatus(long licenceApplicationID)
     {
         using var db = CreateConnection();
-        if (await TraderMayNotAccess(db, licenceApplicationID))
+        if (!await CallerAccess.MayAccessEitherKindAsync(db, User, licenceApplicationID))
             return Forbid();
 
         var status = await db.QueryFirstOrDefaultAsync(

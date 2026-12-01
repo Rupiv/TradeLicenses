@@ -295,11 +295,11 @@ namespace Gba.TradeLicense.Api.Controllers.Licence
                 // Financial year (April–March) of the licence date; licence valid till 31 March of
                 // the last year applied for. (The procedure prints the newest master year instead,
                 // and licenceToDate holds the proposed commencement date.)
+                // Shared with renewal eligibility (LicenceRenewalRules) so both use one validity rule.
                 var start = cert.LicenceFromDate ?? cert.ReceiptDate ?? DateTime.Today;
-                int fyStart = start.Month >= 4 ? start.Year : start.Year - 1;
-                int years = Math.Max(1, r.NoOfYearsApplied ?? 1);
-                cert.FinancialYear = $"{fyStart}-{fyStart + 1}";
-                cert.ValidUpto = new DateTime(fyStart + years, 3, 31);
+                cert.FinancialYear = Gba.TradeLicense.Api.Services.LicenceRenewalRules.FinancialYearLabel(start);
+                cert.ValidUpto = Gba.TradeLicense.Api.Services.LicenceRenewalRules.ValidUpto(
+                    cert.LicenceFromDate, cert.ReceiptDate, r.NoOfYearsApplied, DateTime.Today);
             }
         }
 

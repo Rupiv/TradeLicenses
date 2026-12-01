@@ -35,16 +35,19 @@ public class LicenceFeeCalculatorTests
     }
 
     [Theory]
-    [InlineData(null, true)]       // not sent (older client)
-    [InlineData(0.0, true)]
-    [InlineData(12.5, true)]
-    [InlineData(2.5555, true)]     // 4 decimals = storage precision
-    [InlineData(-1.0, false)]      // negative
-    [InlineData(2.55555, false)]   // more precision than stored
-    [InlineData(1e9, false)]       // beyond the column size
-    public void ValidateHp(double? value, bool valid)
+    // Values as decimal strings: a double -> decimal cast is not exact on every runtime
+    // (2.5555 became 2.5554999999999999 on .NET 11).
+    [InlineData(null, true)]         // not sent (older client)
+    [InlineData("0", true)]
+    [InlineData("12.5", true)]
+    [InlineData("2.5555", true)]     // 4 decimals = storage precision
+    [InlineData("-1", false)]        // negative
+    [InlineData("2.55555", false)]   // more precision than stored
+    [InlineData("1000000000", false)] // beyond the column size
+    public void ValidateHp(string? value, bool valid)
     {
-        var error = LicenceFeeCalculator.ValidateHp(value is null ? null : (decimal)value.Value, "HP");
+        var error = LicenceFeeCalculator.ValidateHp(
+            value is null ? null : decimal.Parse(value, System.Globalization.CultureInfo.InvariantCulture), "HP");
         Assert.Equal(valid, error == null);
     }
 }

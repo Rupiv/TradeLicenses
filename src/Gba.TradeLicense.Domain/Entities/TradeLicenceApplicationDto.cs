@@ -28,6 +28,11 @@ namespace Gba.TradeLicense.Domain.Entities
         public string TradeName { get; set; }
         /// <summary>Paid, but never submitted to the officers (payment redirect failed) -> trader can complete it.</summary>
         public bool AwaitingSubmission { get; set; }
+        /// <summary>
+        /// True when LicenceApplicationID is a Licence_Application (submitted) id - legacy applications
+        /// that never had a draft. Otherwise it is a Licence_Application_Temp (draft) id.
+        /// </summary>
+        public bool IsSubmittedId { get; set; }
         public GeoLocationDtos? GeoLocation { get; set; }
         public List<DocumentDto> Documents { get; set; } = new();
     }

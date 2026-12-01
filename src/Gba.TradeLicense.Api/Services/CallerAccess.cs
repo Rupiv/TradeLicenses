@@ -56,6 +56,27 @@ namespace Gba.TradeLicense.Api.Services
             return await OfficerMayAccessAsync(db, user, licenceApplicationId, kind);
         }
 
+        /// <summary>
+        /// For endpoints whose procedure may read either table by the same number (draft and submitted
+        /// ids are separate sequences): a trader passes only when they own the id in EVERY table where
+        /// it exists, so a collision can never expose another trader's row. Officers / admin: as
+        /// <see cref="MayAccessApplicationAsync"/>.
+        /// </summary>
+        public static async Task<bool> MayAccessEitherKindAsync(IDbConnection db, ClaimsPrincipal user, long licenceApplicationId)
+        {
+            if (!IsTrader(user))
+                return await OfficerMayAccessAsync(db, user, licenceApplicationId);
+
+            var (inDraft, inSubmitted) = await db.QueryFirstAsync<(int, int)>(
+                @"SELECT CASE WHEN EXISTS (SELECT 1 FROM dbo.Licence_Application_Temp WHERE licenceApplicationID = @id) THEN 1 ELSE 0 END,
+                         CASE WHEN EXISTS (SELECT 1 FROM dbo.Licence_Application WHERE licenceApplicationID = @id) THEN 1 ELSE 0 END",
+                new { id = licenceApplicationId });
+            if (inDraft == 0 && inSubmitted == 0) return false;
+            if (inDraft == 1 && !await OwnsApplicationAsync(db, user, licenceApplicationId, ApplicationIdKind.Draft)) return false;
+            if (inSubmitted == 1 && !await OwnsApplicationAsync(db, user, licenceApplicationId, ApplicationIdKind.Submitted)) return false;
+            return true;
+        }
+
         public static async Task<bool> OfficerMayAccessAsync(IDbConnection db, ClaimsPrincipal user,
             long licenceApplicationId, ApplicationIdKind kind = ApplicationIdKind.Any)
         {
@@ -127,8 +148,65 @@ namespace Gba.TradeLicense.Api.Services
             long.TryParse(user.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? user.FindFirst("loginID")?.Value, out var id)
                 ? id : null;
 
-        private static string CallerMobile(ClaimsPrincipal user) =>
+        public static string CallerMobile(ClaimsPrincipal user) =>
             user.FindFirst("mobile")?.Value?.Trim() ?? string.Empty;
+
+        /// <summary>
+        /// May the caller read the application list of <paramref name="ownerLoginId"/>?
+        /// Traders: only their own list. Admin: anyone's. Other officers: no - they work from
+        /// their jurisdiction queues, never from a trader's personal list.
+        /// </summary>
+        public static bool MayListApplicationsOf(ClaimsPrincipal user, long ownerLoginId)
+        {
+            if (ownerLoginId <= 0) return false;
+            if (IsAdmin(user)) return true;
+            return IsTrader(user) && CallerId(user) == ownerLoginId;
+        }
+
+        /// <summary>
+        /// Mobile number used to match legacy (loginID = -1) applications of <paramref name="ownerLoginId"/>:
+        /// the caller's own token claim when they list their own applications (same value every
+        /// per-application check uses), otherwise the owner's registered number.
+        /// </summary>
+        public static async Task<string> OwnerMobileAsync(IDbConnection db, ClaimsPrincipal user, long ownerLoginId)
+        {
+            if (CallerId(user) == ownerLoginId) return CallerMobile(user);
+            var mobile = await db.ExecuteScalarAsync<string?>(
+                "SELECT MobileNumber FROM dbo.User_Login WHERE UserID = @ownerLoginId", new { ownerLoginId });
+            return mobile?.Trim() ?? string.Empty;
+        }
+
+        /// <summary>
+        /// Ownership of a submitted application, as a WHERE fragment over Licence_Application <c>la</c>
+        /// joined to Licence_Master <c>m</c> (parameters @ownerId, @mobile). Same rule as
+        /// <see cref="OwnsApplicationAsync"/>, so a list never shows a row its detail page would refuse.
+        /// </summary>
+        public const string OwnedSubmittedWhere =
+            "(la.loginID = @ownerId OR (la.loginID = -1 AND @mobile <> '' AND LTRIM(RTRIM(m.mobileNumber)) = @mobile))";
+
+        /// <summary>
+        /// Of <paramref name="draftIds"/> (Licence_Application_Temp ids), the ones owned by
+        /// <paramref name="ownerLoginId"/> (same rule as <see cref="OwnsApplicationAsync"/> for drafts).
+        /// </summary>
+        public static async Task<HashSet<long>> OwnedDraftIdsAsync(IDbConnection db, IEnumerable<long> draftIds,
+            long ownerLoginId, string mobile)
+        {
+            var owned = new HashSet<long>();
+            foreach (var chunk in draftIds.Distinct().Chunk(1000)) // SQL Server allows ~2100 parameters
+            {
+                owned.UnionWith(await db.QueryAsync<long>(
+                    @"SELECT CAST(t.licenceApplicationID AS BIGINT)
+                      FROM dbo.Licence_Application_Temp t
+                      LEFT JOIN dbo.Licence_Master_Temp mt ON mt.tradeLicenceID = t.tradeLicenceID
+                      LEFT JOIN dbo.Licence_Master m ON m.tradeLicenceID = t.tradeLicenceID
+                      WHERE t.licenceApplicationID IN @ids
+                        AND (t.loginID = @ownerId
+                             OR (t.loginID = -1 AND @mobile <> ''
+                                 AND (LTRIM(RTRIM(mt.mobileNumber)) = @mobile OR LTRIM(RTRIM(m.mobileNumber)) = @mobile)))",
+                    new { ids = chunk, ownerId = ownerLoginId, mobile }));
+            }
+            return owned;
+        }
 
         /// <summary>
         /// True when the trader owns the application. The id may be a draft id
@@ -218,7 +296,14 @@ namespace Gba.TradeLicense.Api.Services
         public static string SafeDbMessage(Exception ex, string fallback) =>
             ex is Microsoft.Data.SqlClient.SqlException sql && sql.Number >= 50000 ? sql.Message : fallback;
 
-        /// <summary>True when the trader owns the draft / submitted licence record (tradeLicenceID).</summary>
+        /// <summary>
+        /// True when the trader owns the DRAFT licence record (Licence_Master_Temp.tradeLicenceID) - the
+        /// only kind of record the trader endpoints that call this act on (GET / PUT / DELETE / submit
+        /// of a draft record, linking a draft). Licence_Master ids are a separate sequence and are never
+        /// accepted here: a draft row that has already been submitted (its tradeLicenceID re-pointed to
+        /// Licence_Master, and a Licence_Application exists for it) does not grant access to a draft
+        /// record that happens to have the same number.
+        /// </summary>
         public static async Task<bool> OwnsTradeLicenceAsync(IDbConnection db, ClaimsPrincipal user, long tradeLicenceId)
         {
             var callerId = CallerId(user);
@@ -229,18 +314,12 @@ namespace Gba.TradeLicense.Api.Services
                         SELECT 1
                         FROM dbo.Licence_Application_Temp t
                         LEFT JOIN dbo.Licence_Master_Temp mt ON mt.tradeLicenceID = t.tradeLicenceID
-                        LEFT JOIN dbo.Licence_Master m ON m.tradeLicenceID = t.tradeLicenceID
                         WHERE t.tradeLicenceID = @id
+                          AND (t.licenceApplicationStatusID = 1
+                               OR NOT EXISTS (SELECT 1 FROM dbo.Licence_Application la
+                                              WHERE la.tradeLicenceID = t.tradeLicenceID AND la.loginID = t.loginID))
                           AND (t.loginID = @callerId
-                               OR (t.loginID = -1 AND @mobile <> ''
-                                   AND (LTRIM(RTRIM(mt.mobileNumber)) = @mobile OR LTRIM(RTRIM(m.mobileNumber)) = @mobile))))
-                     OR EXISTS (
-                        SELECT 1
-                        FROM dbo.Licence_Application la
-                        LEFT JOIN dbo.Licence_Master m ON m.tradeLicenceID = la.tradeLicenceID
-                        WHERE la.tradeLicenceID = @id
-                          AND (la.loginID = @callerId
-                               OR (la.loginID = -1 AND @mobile <> '' AND LTRIM(RTRIM(m.mobileNumber)) = @mobile)))
+                               OR (t.loginID = -1 AND @mobile <> '' AND LTRIM(RTRIM(mt.mobileNumber)) = @mobile)))
                   THEN 1 ELSE 0 END",
                 new { id = tradeLicenceId, callerId = callerId.Value, mobile = CallerMobile(user) }) == 1;
         }

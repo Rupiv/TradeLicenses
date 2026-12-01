@@ -88,6 +88,7 @@ namespace Gba.TradeLicense.Api.Controllers
                          COALESCE(mp.licenceProcessName, las.licenceApplicationStatusName) AS statusName
                   FROM dbo.Licence_Application_Temp t
                   JOIN dbo.Licence_Application la ON la.tradeLicenceID = t.tradeLicenceID
+                                                 AND la.loginID = t.loginID -- same applicant: master ids collide
                   LEFT JOIN dbo.Master_LicenceProcess mp ON mp.licenceProcessID = la.licenceApplicationStatusID
                   LEFT JOIN dbo.Licence_ApplicationStatus las ON las.licenceApplicationStatusID = la.licenceApplicationStatusID
                   WHERE t.licenceApplicationID = @licenceApplicationId
@@ -577,7 +578,11 @@ namespace Gba.TradeLicense.Api.Controllers
 
                 string? appNo = final.applicationNumber;
                 if (result != null && (result.Submitted == true || Equals(result.Submitted, 1)))
+                {
                     await _smsNotifier.ApplicationReceivedAsync(licenceApplicationId, appNo);
+                    if (await LicenceRenewalStore.GetByDraftAsync(db, licenceApplicationId) != null)
+                        await _smsNotifier.ProvisionalIssuedAsync(licenceApplicationId, appNo);
+                }
 
                 return Ok(new { Submitted = true, ApplicationNumber = appNo });
             }

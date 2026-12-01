@@ -27,6 +27,37 @@ public class LicenceTradeDetailsController : ControllerBase
         => Gba.TradeLicense.Api.Services.CallerAccess.MayAccessApplicationAsync(db, User, licenceApplicationId,
                Gba.TradeLicense.Api.Services.ApplicationIdKind.Draft);
 
+    /// <summary>
+    /// Null when the caller may change trade row <paramref name="tradeDetailsId"/> of draft
+    /// <paramref name="licenceApplicationId"/>; otherwise the result to return. The row must belong to that
+    /// draft (as listed by the same procedure), the caller must have access to the draft, and the draft
+    /// must not be paid yet (the paid amount was computed from its trades).
+    /// </summary>
+    private async Task<IActionResult?> RefuseRowChangeAsync(IDbConnection db, long licenceApplicationId, long tradeDetailsId)
+    {
+        if (licenceApplicationId <= 0)
+            return BadRequest(new { Message = "licenceApplicationId is required." });
+        if (!await MayAccess(db, licenceApplicationId))
+            return Forbid();
+
+        var rows = await db.QueryAsync(
+            "usp_LicenceTradeDetails_CRUD",
+            new { Action = "GET_BY_APP_ID", TempLicenceApplicationID = licenceApplicationId },
+            commandType: CommandType.StoredProcedure);
+        var belongs = rows.Any(r => ((IDictionary<string, object>)r).Any(kv =>
+            string.Equals(kv.Key, "licenceTradeDetailsID", StringComparison.OrdinalIgnoreCase)
+            && kv.Value != null && Convert.ToInt64(kv.Value) == tradeDetailsId));
+        if (!belongs)
+            return Forbid();
+
+        return await PaidRefusalAsync(db, licenceApplicationId);
+    }
+
+    private async Task<IActionResult?> PaidRefusalAsync(IDbConnection db, long licenceApplicationId)
+        => await Gba.TradeLicense.Api.Services.CallerAccess.HasVerifiedPaymentAsync(db, licenceApplicationId)
+            ? Conflict(new { Message = "The fee for this application is already paid, so its trades can no longer be changed." })
+            : null;
+
 
     // ================= INSERT TEMP =================
     [HttpPost("temp")]
@@ -38,6 +69,8 @@ public class LicenceTradeDetailsController : ControllerBase
         using var db = CreateConnection();
         if (!await MayAccess(db, dto.LicenceApplicationID))
             return Forbid();
+        if (await PaidRefusalAsync(db, dto.LicenceApplicationID) is IActionResult paid)
+            return paid;
 
         var id = await db.ExecuteScalarAsync<long>(
             "usp_LicenceTradeDetails_CRUD",
@@ -119,6 +152,8 @@ public class LicenceTradeDetailsController : ControllerBase
         CancellationToken ct)
     {
         using var db = CreateConnection();
+        if (await RefuseRowChangeAsync(db, dto.LicenceApplicationID, id) is IActionResult refused)
+            return refused;
 
         await db.ExecuteAsync(
             "usp_LicenceTradeDetails_CRUD",
@@ -138,9 +173,11 @@ public class LicenceTradeDetailsController : ControllerBase
     // ================= DELETE TEMP =================
     [HttpDelete("temp/{id:long}")]
     [HttpDelete("draft/{id:long}")]
-    public async Task<IActionResult> DeleteTemp(long id, CancellationToken ct)
+    public async Task<IActionResult> DeleteTemp(long id, [FromQuery] long licenceApplicationId, CancellationToken ct)
     {
         using var db = CreateConnection();
+        if (await RefuseRowChangeAsync(db, licenceApplicationId, id) is IActionResult refused)
+            return refused;
 
         await db.ExecuteAsync(
             "usp_LicenceTradeDetails_CRUD",
