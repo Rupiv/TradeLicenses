@@ -21,14 +21,17 @@ public class LoginMasterController : ControllerBase
         => new SqlConnection(_config.GetConnectionString("Default"));
 
     // Never send stored passwords (or hashes) to the browser; the edit form clears it anyway.
-    private static object? WithoutPassword(object? row)
+    // Returns a plain Dictionary so System.Text.Json serializes all columns reliably
+    // (DapperRow is an internal type whose dictionary interface is not always picked up).
+    private static IDictionary<string, object?>? WithoutPassword(object? row)
     {
         if (row is IDictionary<string, object> dict)
         {
-            foreach (var key in dict.Keys.Where(k => k.Contains("password", StringComparison.OrdinalIgnoreCase)).ToList())
-                dict.Remove(key);
+            return dict
+                .Where(kv => !kv.Key.Contains("password", StringComparison.OrdinalIgnoreCase))
+                .ToDictionary(kv => kv.Key, kv => (object?)kv.Value);
         }
-        return row;
+        return null;
     }
 
     /* ================= CREATE ================= */
@@ -176,7 +179,7 @@ public class LoginMasterController : ControllerBase
             totalRecords = await multi.ReadFirstAsync<int>();
 
             /* ========= SECOND RESULT SET → DATA ========= */
-            users = (await multi.ReadAsync()).Select(u => WithoutPassword((object?)u)).ToList();
+            users = (await multi.ReadAsync()).Select(u => (object?)WithoutPassword((object?)u)).ToList();
         }
 
         return Ok(new

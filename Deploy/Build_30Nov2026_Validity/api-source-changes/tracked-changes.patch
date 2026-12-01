@@ -1,0 +1,258 @@
+diff --git a/src/Gba.TradeLicense.Api/Controllers/Licence/GeneratedLicenceCertificateController.cs b/src/Gba.TradeLicense.Api/Controllers/Licence/GeneratedLicenceCertificateController.cs
+index fd4deb4..c53827c 100644
+--- a/src/Gba.TradeLicense.Api/Controllers/Licence/GeneratedLicenceCertificateController.cs
++++ b/src/Gba.TradeLicense.Api/Controllers/Licence/GeneratedLicenceCertificateController.cs
+@@ -1,4 +1,4 @@
+-﻿using System.ComponentModel.DataAnnotations;
++using System.ComponentModel.DataAnnotations;
+ using System.Security.Cryptography;
+ using Dapper;
+ using Gba.TradeLicense.Api.Services;
+@@ -195,6 +195,18 @@ namespace Gba.TradeLicense.Api.Controllers.Licence
+                 if (cert is null)
+                     return NotFound("Generated licence not found.");
+ 
++                // A saved PDF generated before the validity setting changed can contain an old expiry.
++                // Return not found so the approved certificate is regenerated using the current rule.
++                var settings = await LicenceValiditySettings.ReadAsync(_db.Database.GetDbConnection());
++                if (settings != null && (cert.ModifiedOn ?? cert.CreatedOn) < settings.ModifiedOn)
++                {
++                    var hasApproval = await _db.Database.GetDbConnection().ExecuteScalarAsync<int>(
++                        @"SELECT COUNT(1) FROM dbo.Licence_Flow
++                          WHERE licenceApplicationID = @id AND licenceProcessID = 3 AND entryDate IS NOT NULL",
++                        new { id = licenceApplicationID }) > 0;
++                    if (hasApproval)
++                        return NotFound("The licence certificate must be regenerated with the current validity.");
++                }
+                 var webRoot = _env.WebRootPath;
+                 if (string.IsNullOrWhiteSpace(webRoot))
+                     webRoot = @"C:\inetpub\vhosts\pickitover.com\httpdocs\api\wwwroot"; // production fallback
+diff --git a/src/Gba.TradeLicense.Api/Controllers/Licence/LicenceCertificateController.cs b/src/Gba.TradeLicense.Api/Controllers/Licence/LicenceCertificateController.cs
+index 5859ea2..02a7abe 100644
+--- a/src/Gba.TradeLicense.Api/Controllers/Licence/LicenceCertificateController.cs
++++ b/src/Gba.TradeLicense.Api/Controllers/Licence/LicenceCertificateController.cs
+@@ -1,4 +1,4 @@
+-﻿using System.Data;
++using System.Data;
+ using Dapper;
+ using Gba.TradeLicense.Domain.Entities;
+ using Microsoft.AspNetCore.Mvc;
+@@ -142,6 +142,23 @@ namespace Gba.TradeLicense.Api.Controllers.Licence
+ 
+                 await reader.CloseAsync();
+                 await AddOnlinePaymentDetails(con, result);
++                var validitySettings = await Gba.TradeLicense.Api.Services.LicenceValiditySettings.ReadAsync(con);
++                if (validitySettings != null && result.Count > 0)
++                {
++                    var approvalDates = await con.QueryAsync<(long Id, DateTime? ApprovedOn)>(
++                        @"SELECT a.licenceApplicationID AS Id,
++                                 (SELECT MAX(f.entryDate) FROM dbo.Licence_Flow f
++                                  WHERE f.licenceApplicationID = a.licenceApplicationID AND f.licenceProcessID = 3) AS ApprovedOn
++                          FROM dbo.Licence_Application a WHERE a.licenceApplicationID IN @ids",
++                        new { ids = result.Select(x => x.LicenceApplicationID).Distinct().ToArray() });
++                    var dates = approvalDates.ToDictionary(x => x.Id, x => x.ApprovedOn);
++                    foreach (var cert in result)
++                        if (dates.TryGetValue(cert.LicenceApplicationID, out var approved) && approved.HasValue)
++                        {
++                            cert.LicenceIssuedOn = approved.Value;
++                            cert.ValidUpto = Gba.TradeLicense.Api.Services.LicenceValiditySettings.Expiry(approved.Value, validitySettings.ValidityYears);
++                        }
++                }
+                 try
+                 {
+                     await AddGbaLocation(con, result);
+diff --git a/src/Gba.TradeLicense.Api/Controllers/LicenceRenewalController.cs b/src/Gba.TradeLicense.Api/Controllers/LicenceRenewalController.cs
+index ce236ed..81485f1 100644
+--- a/src/Gba.TradeLicense.Api/Controllers/LicenceRenewalController.cs
++++ b/src/Gba.TradeLicense.Api/Controllers/LicenceRenewalController.cs
+@@ -47,6 +47,7 @@ namespace Gba.TradeLicense.Api.Controllers
+             public long TradeLicenceID { get; set; }
+             public DateTime? ApplicationSubmitDate { get; set; }
+             public DateTime? LicenceFromDate { get; set; }
++            public DateTime? ApprovedOn { get; set; }
+             public int? NoOfYearsApplied { get; set; }
+             public DateTime? ReceiptDate { get; set; }
+             public long? SourceDraftId { get; set; }
+@@ -59,7 +60,8 @@ namespace Gba.TradeLicense.Api.Controllers
+             public string? Pincode { get; set; }
+             public string? LicenceNumber { get; set; }
+ 
+-            public DateTime ValidUpto(DateTime today) =>
++            public DateTime ValidUpto(DateTime today, LicenceValiditySettings.Settings? settings) =>
++                settings != null && ApprovedOn.HasValue ? LicenceValiditySettings.Expiry(ApprovedOn.Value, settings.ValidityYears) :
+                 LicenceRenewalRules.ValidUpto(LicenceFromDate, ReceiptDate, NoOfYearsApplied, today);
+ 
+             public string Address => string.Join(", ", new[] { DoorNumber, Address1, Address2, Address3, Pincode }
+@@ -73,6 +75,7 @@ namespace Gba.TradeLicense.Api.Controllers
+                    CAST(la.tradeLicenceID AS BIGINT) AS TradeLicenceID,
+                    CAST(la.applicationSubmitDate AS DATETIME) AS ApplicationSubmitDate,
+                    CAST(la.licenceFromDate AS DATETIME) AS LicenceFromDate,
++                   (SELECT MAX(f.entryDate) FROM dbo.Licence_Flow f WHERE f.licenceApplicationID = la.licenceApplicationID AND f.licenceProcessID = 3) AS ApprovedOn,
+                    CAST(la.NoOfYearsApplied AS INT) AS NoOfYearsApplied,
+                    CAST(COALESCE(od.receiptDate, la.receiptDate) AS DATETIME) AS ReceiptDate,
+                    od.draftId AS SourceDraftId,
+@@ -117,6 +120,7 @@ namespace Gba.TradeLicense.Api.Controllers
+             using var db = new SqlConnection(_connStr);
+             var today = DateTime.Today;
+             var enabled = await LicenceRenewalStore.TableExistsAsync(db);
++            var validitySettings = await LicenceValiditySettings.ReadAsync(db);
+ 
+             var licences = (await db.QueryAsync<SourceLicence>(
+                 SourceLicenceSql + " ORDER BY la.licenceApplicationID DESC",
+@@ -131,7 +135,7 @@ namespace Gba.TradeLicense.Api.Controllers
+ 
+             var items = licences.Select(l =>
+             {
+-                var validUpto = l.ValidUpto(today);
++                var validUpto = l.ValidUpto(today, validitySettings);
+                 latestBySource.TryGetValue(l.LicenceApplicationID, out var renewal);
+                 var stage = renewal?.Stage(today) ?? RenewalStage.None;
+                 var reason = enabled ? LicenceRenewalRules.CannotStartReason(validUpto, today, stage) : NotEnabledMessage;
+@@ -144,12 +148,12 @@ namespace Gba.TradeLicense.Api.Controllers
+                     tradeName = l.TradeName,
+                     applicantName = l.ApplicantName,
+                     address = l.Address,
+-                    validFrom = l.LicenceFromDate ?? l.ReceiptDate,
++                    validFrom = (validitySettings != null ? l.ApprovedOn : null) ?? l.LicenceFromDate ?? l.ReceiptDate,
+                     validUpto,
+                     validity = LicenceRenewalRules.Validity(validUpto, today).ToString(),
+                     canRenew = reason == null,
+                     cannotRenewReason = reason,
+-                    minimumYears = LicenceRenewalRules.MinimumYears(validUpto, today),
++                    minimumYears = validitySettings?.ValidityYears ?? LicenceRenewalRules.MinimumYears(validUpto, today),
+                     renewalFrom = LicenceRenewalRules.RenewalFrom(validUpto),
+                     renewal = renewal == null || stage == RenewalStage.None ? null : new
+                     {
+@@ -171,7 +175,7 @@ namespace Gba.TradeLicense.Api.Controllers
+                 };
+             }).ToList();
+ 
+-            return Ok(new { renewalEnabled = enabled, today, licences = items });
++            return Ok(new { renewalEnabled = enabled, today, validityYears = validitySettings?.ValidityYears, licences = items });
+         }
+ 
+         // =====================================================================
+@@ -198,7 +202,8 @@ namespace Gba.TradeLicense.Api.Controllers
+                 return NotFound(new { Message = "Approved licence not found in your account." });
+ 
+             var today = DateTime.Today;
+-            var validUpto = source.ValidUpto(today);
++            var validitySettings = await LicenceValiditySettings.ReadAsync(db);
++            var validUpto = source.ValidUpto(today, validitySettings);
+ 
+             // One renewal at a time per licence: serialise starts for this licence (session lock,
+             // because the copy below also runs on other connections).
+@@ -223,7 +228,9 @@ namespace Gba.TradeLicense.Api.Controllers
+ 
+                 if (LicenceRenewalRules.CannotStartReason(validUpto, today, stage) is string reason)
+                     return Conflict(new { Message = reason });
+-                if (LicenceRenewalRules.ValidateYears(req.Years, validUpto, today) is string yearsError)
++                if (validitySettings != null && req.Years != validitySettings.ValidityYears)
++                    return BadRequest(new { Message = $"The configured licence validity is {validitySettings.ValidityYears} year(s). Please reload and try again." });
++                if (validitySettings == null && LicenceRenewalRules.ValidateYears(req.Years, validUpto, today) is string yearsError)
+                     return BadRequest(new { Message = yearsError });
+                 // The fee is computed from the licence's trades; without them it cannot be renewed online
+                 if ((await LicenceRenewalStore.SourceTradeSubIdsAsync(db, source.LicenceApplicationID)).Count == 0)
+@@ -488,8 +495,10 @@ namespace Gba.TradeLicense.Api.Controllers
+             catch (SqlException ex) when (ex.Number == 208) { }
+ 
+             var today = DateTime.Today;
++            var validitySettings = await LicenceValiditySettings.ReadAsync(db);
+             return Ok(new
+             {
++                validityYears = validitySettings?.ValidityYears,
+                 draftLicenceApplicationID = draftId,
+                 sourceLicenceApplicationID = link.SourceLicenceApplicationID,
+                 sourceApplicationNumber = (string?)source?.applicationNumber,
+diff --git a/src/Gba.TradeLicense.Api/Controllers/PaymentController.cs b/src/Gba.TradeLicense.Api/Controllers/PaymentController.cs
+index 24e80c6..f724a61 100644
+--- a/src/Gba.TradeLicense.Api/Controllers/PaymentController.cs
++++ b/src/Gba.TradeLicense.Api/Controllers/PaymentController.cs
+@@ -199,7 +199,10 @@ namespace Gba.TradeLicense.Api.Controllers
+                     if (sourceSubs.Count == 0 || !sourceSubs.SequenceEqual(draftSubs))
+                         return BadRequest(new { Message = "A renewal must keep the trades of the licence. To change trades, apply for a new licence." });
+ 
+-                    if (Gba.TradeLicense.Api.Services.LicenceRenewalRules.ValidateYears(renewal.NoOfYears, renewal.SourceValidUpto, DateTime.Today) is string yearsError)
++                    var validitySettings = await Gba.TradeLicense.Api.Services.LicenceValiditySettings.ReadAsync(check);
++                    if (validitySettings != null && renewal.NoOfYears != validitySettings.ValidityYears)
++                        return BadRequest(new { Message = "The configured licence validity changed since this renewal was started. Please contact the GBA office before making payment." });
++                    if (validitySettings == null && Gba.TradeLicense.Api.Services.LicenceRenewalRules.ValidateYears(renewal.NoOfYears, renewal.SourceValidUpto, DateTime.Today) is string yearsError)
+                         return BadRequest(new { Message = yearsError + " Cancel this renewal and start it again." });
+                     years = renewal.NoOfYears;
+                 }
+@@ -613,8 +616,38 @@ namespace Gba.TradeLicense.Api.Controllers
+             if (!await Services.CallerAccess.MayAccessApplicationAsync(db, User, licenceApplicationId, Services.ApplicationIdKind.Draft))
+                 return Forbid();
+ 
+-            var audit = await db.QueryFirstOrDefaultAsync<dynamic>(
+-                @"SELECT TOP 1 TxnId, CorporationId, Amount, PaymentStage AS paymentStatus, CreatedOn AS createdAt
++            return await GetPaymentStatusAsync(db, licenceApplicationId);
++        }
++
++        // Officer screens use submitted IDs; payment audit rows belong to the online draft.
++        [HttpGet("check-status/submitted/{licenceApplicationId:long}")]
++        public async Task<IActionResult> CheckSubmittedPaymentStatus(long licenceApplicationId)
++        {
++            await using var db = new SqlConnection(_connectionString);
++            await db.OpenAsync();
++
++            if (!await Services.CallerAccess.OfficerMayAccessAsync(db, User, licenceApplicationId, Services.ApplicationIdKind.Submitted))
++                return Forbid();
++
++            var draftId = await db.ExecuteScalarAsync<long?>(
++                @"SELECT TOP 1 t.licenceApplicationID
++                  FROM dbo.Licence_Application la
++                  JOIN dbo.Licence_Application_Temp t ON t.tradeLicenceID = la.tradeLicenceID AND t.loginID = la.loginID
++                  WHERE la.licenceApplicationID = @id
++                    AND la.licenceApplicationID = (SELECT MAX(latest.licenceApplicationID)
++                        FROM dbo.Licence_Application latest WHERE latest.tradeLicenceID = t.tradeLicenceID)
++                  ORDER BY t.licenceApplicationID DESC",
++                new { id = licenceApplicationId });
++
++            if (draftId == null)
++                return NotFound(new { Message = "No online payment record found for this application." });
++
++            return await GetPaymentStatusAsync(db, draftId.Value);
++        }
++
++        private async Task<IActionResult> GetPaymentStatusAsync(SqlConnection db, long licenceApplicationId)
++        {            var audit = await db.QueryFirstOrDefaultAsync<dynamic>(
++                @"SELECT TOP 1 TxnId AS txnId, CorporationId AS corporationId, Amount AS amount, PaymentStage AS paymentStatus, CreatedOn AS createdAt
+                   FROM dbo.Payment_Audit_Log
+                   WHERE LicenceApplicationId = @id AND ISNULL(IsActive, 1) = 1
+                   ORDER BY CreatedOn DESC",
+diff --git a/src/Gba.TradeLicense.Domain/Entities/ApprovedLicenceCertificateDto.cs b/src/Gba.TradeLicense.Domain/Entities/ApprovedLicenceCertificateDto.cs
+index 0a6e08b..7469c0c 100644
+--- a/src/Gba.TradeLicense.Domain/Entities/ApprovedLicenceCertificateDto.cs
++++ b/src/Gba.TradeLicense.Domain/Entities/ApprovedLicenceCertificateDto.cs
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.Collections.Generic;
+ using System.Linq;
+ using System.Text;
+@@ -38,6 +38,7 @@ namespace Gba.TradeLicense.Domain.Entities
+ 
+         // Online (portal) applications only: validity end, amount actually paid and payment mode
+         public DateTime? ValidUpto { get; set; }
++        public DateTime? LicenceIssuedOn { get; set; }
+         public decimal? AmountPaid { get; set; }
+         public string? PaymentMode { get; set; }
+     }
+diff --git a/tests/Gba.TradeLicense.Api.Tests/LicenceRenewalRulesTests.cs b/tests/Gba.TradeLicense.Api.Tests/LicenceRenewalRulesTests.cs
+index 85245ed..ec071bd 100644
+--- a/tests/Gba.TradeLicense.Api.Tests/LicenceRenewalRulesTests.cs
++++ b/tests/Gba.TradeLicense.Api.Tests/LicenceRenewalRulesTests.cs
+@@ -5,6 +5,12 @@ namespace Gba.TradeLicense.Api.Tests;
+ 
+ public class LicenceRenewalRulesTests
+ {
++    [Fact]
++    public void ConfiguredValidityCoversFullYearsFromApproval()
++    {
++        Assert.Equal(new DateTime(2027, 11, 29), Gba.TradeLicense.Api.Services.LicenceValiditySettings.Expiry(new DateTime(2026, 11, 30, 16, 0, 0), 1));
++        Assert.Equal(new DateTime(2025, 2, 27), Gba.TradeLicense.Api.Services.LicenceValiditySettings.Expiry(new DateTime(2024, 2, 29), 1));
++    }
+     private static DateTime D(int y, int m, int d) => new(y, m, d);
+ 
+     [Theory]

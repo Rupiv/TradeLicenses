@@ -1,4 +1,4 @@
-﻿using System.Data;
+using System.Data;
 using Dapper;
 using Gba.TradeLicense.Domain.Entities;
 using Microsoft.AspNetCore.Mvc;
@@ -142,6 +142,7 @@ namespace Gba.TradeLicense.Api.Controllers.Licence
 
                 await reader.CloseAsync();
                 await AddOnlinePaymentDetails(con, result);
+                await AddApprovalValidity(con, result);
                 try
                 {
                     await AddGbaLocation(con, result);
@@ -302,6 +303,36 @@ namespace Gba.TradeLicense.Api.Controllers.Licence
             }
         }
 
+        // Use the recorded approval for both new licences and renewals. Older records without
+        // approval history keep their existing certificate dates until they can be reviewed.
+        private static async Task AddApprovalValidity(SqlConnection con, List<ApprovedLicenceCertificateDto> certificates)
+        {
+            if (certificates.Count == 0)
+                return;
+
+            var approvals = await con.QueryAsync<(long LicenceApplicationID, DateTime? ApprovedOn)>(
+                @"SELECT licenceApplicationID, MAX(entryDate) AS ApprovedOn
+                  FROM dbo.Licence_ApplicationStatusDetails
+                  WHERE licenceApplicationID IN @ids AND licenceApplicationStatusID = 3
+                  GROUP BY licenceApplicationID",
+                new { ids = certificates.Select(c => c.LicenceApplicationID).Distinct().ToArray() });
+
+            // Installations without the settings migration retain the default of one year.
+            var settingsExists = await con.ExecuteScalarAsync<int>(
+                "SELECT CASE WHEN OBJECT_ID(N'dbo.Licence_Validity_Settings', N'U') IS NULL THEN 0 ELSE 1 END");
+            var years = settingsExists == 1
+                ? await con.ExecuteScalarAsync<int?>("SELECT ValidityYears FROM dbo.Licence_Validity_Settings WHERE SettingsId = 1") ?? 1
+                : 1;
+            var byApplication = approvals.ToDictionary(x => x.LicenceApplicationID, x => x.ApprovedOn);
+            foreach (var cert in certificates)
+            {
+                if (!byApplication.TryGetValue(cert.LicenceApplicationID, out var approvedOn) || !approvedOn.HasValue)
+                    continue;
+
+                cert.LicenceIssuedOn = approvedOn;
+                cert.ValidUpto = approvedOn.Value.Date.AddYears(years).AddDays(-1);
+            }
+        }
         // Corporation + GBA ward for licences whose location was confirmed (CONFIRMED in vw_LicenceCorporation).
         // Older licences are left as they are, so their certificate prints exactly as before.
         private static async Task AddGbaLocation(SqlConnection con, List<ApprovedLicenceCertificateDto> certificates)

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -37,6 +37,7 @@ namespace Gba.TradeLicense.Domain.Entities
         public string? GbaWardName { get; set; }
 
         // Online (portal) applications only: validity end, amount actually paid and payment mode
+        public DateTime? LicenceIssuedOn { get; set; }
         public DateTime? ValidUpto { get; set; }
         public decimal? AmountPaid { get; set; }
         public string? PaymentMode { get; set; }

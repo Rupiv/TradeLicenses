@@ -594,7 +594,37 @@ namespace Gba.TradeLicense.Api.Controllers
             if (!await Services.CallerAccess.MayAccessApplicationAsync(db, User, licenceApplicationId, Services.ApplicationIdKind.Draft))
                 return Forbid();
 
-            var audit = await db.QueryFirstOrDefaultAsync<dynamic>(
+            return await GetPaymentStatusAsync(db, licenceApplicationId);
+        }
+
+        // Officer screens use submitted IDs; payment audit rows belong to the online draft.
+        [HttpGet("check-status/submitted/{licenceApplicationId:long}")]
+        public async Task<IActionResult> CheckSubmittedPaymentStatus(long licenceApplicationId)
+        {
+            await using var db = new SqlConnection(_connectionString);
+            await db.OpenAsync();
+
+            if (!await Services.CallerAccess.OfficerMayAccessAsync(db, User, licenceApplicationId, Services.ApplicationIdKind.Submitted))
+                return Forbid();
+
+            var draftId = await db.ExecuteScalarAsync<long?>(
+                @"SELECT TOP 1 t.licenceApplicationID
+                  FROM dbo.Licence_Application la
+                  JOIN dbo.Licence_Application_Temp t ON t.tradeLicenceID = la.tradeLicenceID AND t.loginID = la.loginID
+                  WHERE la.licenceApplicationID = @id
+                    AND la.licenceApplicationID = (SELECT MAX(latest.licenceApplicationID)
+                        FROM dbo.Licence_Application latest WHERE latest.tradeLicenceID = t.tradeLicenceID)
+                  ORDER BY t.licenceApplicationID DESC",
+                new { id = licenceApplicationId });
+
+            if (draftId == null)
+                return NotFound(new { Message = "No online payment record found for this application." });
+
+            return await GetPaymentStatusAsync(db, draftId.Value);
+        }
+
+        private async Task<IActionResult> GetPaymentStatusAsync(SqlConnection db, long licenceApplicationId)
+        {            var audit = await db.QueryFirstOrDefaultAsync<dynamic>(
                 @"SELECT TOP 1 TxnId AS txnId, CorporationId AS corporationId, Amount AS amount, PaymentStage AS paymentStatus, CreatedOn AS createdAt
                   FROM dbo.Payment_Audit_Log
                   WHERE LicenceApplicationId = @id AND ISNULL(IsActive, 1) = 1
