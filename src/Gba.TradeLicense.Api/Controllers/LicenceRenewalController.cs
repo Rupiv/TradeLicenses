@@ -66,8 +66,25 @@ namespace Gba.TradeLicense.Api.Controllers
                 .Where(p => !string.IsNullOrWhiteSpace(p)).Select(p => p!.Trim()));
         }
 
-        // Approved licences owned by @ownerId (same ownership rule as every per-application check).
+        // Approved licences of the signed-in trader. Renewal lists ONLY licences that:
+        //   - have the caller's mobile (token claim) as registered mobile (Licence_Master.mobileNumber), or
+        //   - have the caller's registered email (User_Login.EmailID) as registered email (Licence_Master.emailID), or
+        //   - the caller applied for online themselves: a paid portal draft (od) created under their
+        //     login. Covers a trader who applied with a different mobile / email on the form.
+        // A bare "la.loginID = @ownerId" is deliberately NOT used: on legacy / office-entered licences
+        // loginID is the login that keyed the record in, which can equal a trader's user id and listed
+        // other people's licences. Those records have no portal draft, so the od check excludes them.
         // Receipt date of online licences comes from their draft (as on the certificate).
+        internal const string RenewalOwnerWhere =
+            "((@mobile <> '' AND LTRIM(RTRIM(m.mobileNumber)) = @mobile)" +
+            " OR (@email <> '' AND LOWER(LTRIM(RTRIM(m.emailID))) = @email)" +
+            " OR (la.loginID = @ownerId AND od.draftId IS NOT NULL))";
+
+        /// <summary>Caller's registered email, trimmed and lower-cased ('' when none).</summary>
+        private static async Task<string> CallerEmailAsync(SqlConnection db, long me) =>
+            (await db.ExecuteScalarAsync<string?>(
+                "SELECT EmailID FROM dbo.User_Login WHERE UserID = @me", new { me }))?.Trim().ToLowerInvariant() ?? string.Empty;
+
         private static readonly string SourceLicenceSql = $@"
             SELECT CAST(la.licenceApplicationID AS BIGINT) AS LicenceApplicationID, la.applicationNumber AS ApplicationNumber,
                    CAST(la.tradeLicenceID AS BIGINT) AS TradeLicenceID,
@@ -89,7 +106,7 @@ namespace Gba.TradeLicense.Api.Controllers
                 ORDER BY T.licenceApplicationID DESC
             ) od
             WHERE la.licenceApplicationStatusID = {LicenceRenewalRules.StatusApproved}
-              AND {CallerAccess.OwnedSubmittedWhere}
+              AND {RenewalOwnerWhere}
               -- an older approval replaced by a later one on the same record is not renewable again
               AND NOT EXISTS (SELECT 1 FROM dbo.Licence_Application newer
                               WHERE newer.tradeLicenceID = la.tradeLicenceID
@@ -120,7 +137,7 @@ namespace Gba.TradeLicense.Api.Controllers
 
             var licences = (await db.QueryAsync<SourceLicence>(
                 SourceLicenceSql + " ORDER BY la.licenceApplicationID DESC",
-                new { ownerId = me, mobile = CallerAccess.CallerMobile(User) })).ToList();
+                new { ownerId = me, mobile = CallerAccess.CallerMobile(User), email = await CallerEmailAsync(db, me) })).ToList();
 
             var progress = enabled
                 ? await LicenceRenewalStore.GetProgressAsync(db, licences.Select(l => l.LicenceApplicationID))
@@ -193,7 +210,7 @@ namespace Gba.TradeLicense.Api.Controllers
 
             var source = await db.QueryFirstOrDefaultAsync<SourceLicence>(
                 SourceLicenceSql + " AND la.licenceApplicationID = @id",
-                new { ownerId = me, mobile = CallerAccess.CallerMobile(User), id = req.LicenceApplicationId });
+                new { ownerId = me, mobile = CallerAccess.CallerMobile(User), email = await CallerEmailAsync(db, me), id = req.LicenceApplicationId });
             if (source == null)
                 return NotFound(new { Message = "Approved licence not found in your account." });
 
