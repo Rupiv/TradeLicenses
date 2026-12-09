@@ -21,8 +21,8 @@ namespace Gba.TradeLicense.Api.Services
 
     /// <summary>
     /// Server-side Google reCAPTCHA check (siteverify). Fails closed: a missing secret, an
-    /// unreachable provider or an unreadable answer is a failed check. The only bypass is
-    /// ReCaptcha:BypassValidation = true, and it is honoured in the Development environment only.
+    /// unreachable provider or an unreadable answer is a failed check.
+    /// Set ReCaptcha:Enabled = false in appsettings.json to skip verification entirely.
     /// The secret comes from configuration (environment) and is sent in the POST body.
     /// </summary>
     public sealed class RecaptchaVerifier
@@ -43,6 +43,12 @@ namespace Gba.TradeLicense.Api.Services
 
         public async Task<CaptchaResult> VerifyAsync(string? token, string? remoteIp, CancellationToken ct = default)
         {
+            if (!_config.GetValue("ReCaptcha:Enabled", true))
+            {
+                _logger.LogInformation("reCAPTCHA is disabled via ReCaptcha:Enabled = false");
+                return new CaptchaResult(CaptchaOutcome.Valid);
+            }
+
             if (_env.IsDevelopment() && _config.GetValue<bool>("ReCaptcha:BypassValidation"))
                 return new CaptchaResult(CaptchaOutcome.Valid);
 

@@ -41,6 +41,10 @@ public class LicenceApplicationController : ControllerBase
         => LicenceFeeCalculator.ValidateHp(dto.PowerHP, "Seeking Power Licence (HP)")
            ?? LicenceFeeCalculator.ValidateHp(dto.GeneratorHP, "Installed Generator (HP)");
 
+    private static async Task<bool> MissingPowerStorageAsync(IDbConnection db, LicenceApplicationUpsertDto dto)
+        => ((dto.PowerHP ?? 0) > 0 || (dto.GeneratorHP ?? 0) > 0)
+           && await db.ExecuteScalarAsync<int>("SELECT CASE WHEN OBJECT_ID(N'dbo.Licence_Application_PowerHP', N'U') IS NULL THEN 1 ELSE 0 END") == 1;
+
     // ================= INSERT DRAFT =================
     [HttpPost("draft")]
     public async Task<IActionResult> InsertDraft(
@@ -59,6 +63,9 @@ public class LicenceApplicationController : ControllerBase
             dto = dto with { LicenseType = "" };
 
         using var db = CreateConnection();
+
+        if (await MissingPowerStorageAsync(db, dto))
+            return StatusCode(503, new { Message = "Power details cannot be saved right now. Please contact support before making payment." });
 
         // A draft may only be attached to a licence record the caller may use (stops a trader from
         // linking someone else's record and thereby becoming its owner)
@@ -110,6 +117,9 @@ public class LicenceApplicationController : ControllerBase
         {
             dto = dto with { LicenseType = "" };
         }
+
+        if (await MissingPowerStorageAsync(db, dto))
+            return StatusCode(503, new { Message = "Power details cannot be saved right now. Please contact support before making payment." });
 
         db.Open();
         using var transaction = db.BeginTransaction();
@@ -220,8 +230,62 @@ public class LicenceApplicationController : ControllerBase
     public async Task<IActionResult> DeleteDraft(long id, CancellationToken ct)
     {
         using var db = CreateConnection();
+        if (!CallerAccess.IsTrader(User))
+            return Forbid();
         if (await TraderMayNotAccess(db, id, ApplicationIdKind.Draft))
             return Forbid();
+
+        db.Open();
+        using var transaction = db.BeginTransaction(IsolationLevel.Serializable);
+        var lockResult = await db.ExecuteScalarAsync<int>(
+            @"DECLARE @result int; EXEC @result = sys.sp_getapplock @Resource = @resource,
+                 @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000;
+              SELECT @result;", new { resource = $"trade-licence-payment-draft:{id}" }, transaction);
+        if (lockResult < 0)
+            return Conflict(new { Message = "This application is busy. Please try again." });
+        var draft = await db.QuerySingleOrDefaultAsync<(int StatusId, string? ReceiptNumber, long TradeLicenceId, long LoginId)?>(
+            @"SELECT licenceApplicationStatusID AS StatusId, receiptNumber AS ReceiptNumber,
+                     tradeLicenceID AS TradeLicenceId, loginID AS LoginId
+              FROM dbo.Licence_Application_Temp WITH (UPDLOCK, HOLDLOCK)
+              WHERE licenceApplicationID = @id", new { id }, transaction);
+        if (draft == null) return NotFound(new { Message = "Draft not found." });
+        if (draft.Value.StatusId != 1 || !string.IsNullOrWhiteSpace(draft.Value.ReceiptNumber))
+            return Conflict(new { Message = "Only unpaid draft applications can be deleted." });
+
+        var hasSubmissionOrPayment = await db.ExecuteScalarAsync<int>(
+            @"SELECT CASE WHEN EXISTS (SELECT 1 FROM dbo.Licence_Application
+                  WHERE tradeLicenceID = @tradeId AND loginID = @loginId)
+              OR EXISTS (SELECT 1 FROM dbo.Payment_Audit_Log
+                  WHERE LicenceApplicationId = @id)
+              OR EXISTS (SELECT 1 FROM dbo.Licence_Payments_Temp
+                  WHERE licenceApplicationID = @id) THEN 1 ELSE 0 END",
+            new { id, tradeId = draft.Value.TradeLicenceId, loginId = draft.Value.LoginId }, transaction);
+        if (hasSubmissionOrPayment != 0)
+            return Conflict(new { Message = "This application has a payment attempt or submission and cannot be deleted. Please contact support." });
+
+        var isRenewal = await db.ExecuteScalarAsync<int>(
+            @"DECLARE @found int = 0;
+              IF OBJECT_ID(N'dbo.Licence_Renewal', N'U') IS NOT NULL
+                  EXEC sys.sp_executesql N'SELECT @value = CASE WHEN EXISTS (SELECT 1 FROM dbo.Licence_Renewal WHERE draftLicenceApplicationID = @draftId) THEN 1 ELSE 0 END',
+                      N'@draftId bigint, @value int OUTPUT', @draftId = @id, @value = @found OUTPUT;
+              SELECT @found;", new { id }, transaction);
+        if (isRenewal != 0)
+            return Conflict(new { Message = "This is a renewal draft and cannot be deleted here. Please contact support." });
+
+        // These two tables have NO ACTION foreign keys to the draft header. Remove their rows
+        // within the same transaction so an error leaves the entire draft intact. Payment rows
+        // are never deleted; their presence blocks deletion above.
+        await db.ExecuteAsync(
+            @"DELETE FROM dbo.Licence_TradeDetails_Temp WHERE licenceApplicationID = @id;
+              DELETE FROM dbo.Licence_PowerDetails_Temp WHERE licenceApplicationID = @id;",
+            new { id }, transaction);
+
+        // HP storage is optional on older databases. Use dynamic SQL to avoid referencing an
+        // absent table at compile time.
+        await db.ExecuteAsync(
+            @"IF OBJECT_ID(N'dbo.Licence_Application_PowerHP', N'U') IS NOT NULL
+                  EXEC sys.sp_executesql N'DELETE FROM dbo.Licence_Application_PowerHP WHERE LicenceApplicationID = @draftId',
+                       N'@draftId bigint', @draftId = @id;", new { id }, transaction);
 
         await db.ExecuteAsync(
             "usp_LicenceApplication_CRUD",
@@ -230,8 +294,15 @@ public class LicenceApplicationController : ControllerBase
                 Action = "DELETE_TEMP",
                 LicenceApplicationID = id
             },
+            transaction: transaction,
             commandType: CommandType.StoredProcedure
         );
+
+        var remaining = await db.ExecuteScalarAsync<int>(
+            "SELECT COUNT(1) FROM dbo.Licence_Application_Temp WHERE licenceApplicationID = @id", new { id }, transaction);
+        if (remaining != 0)
+            return Conflict(new { Message = "The draft could not be deleted. Please contact support." });
+        transaction.Commit();
 
         return Ok(new { Deleted = true });
     }

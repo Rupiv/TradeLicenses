@@ -168,6 +168,8 @@ namespace Gba.TradeLicense.Api.Controllers
                 new { finalId });
 
             long tradeLicenceId = Convert.ToInt64(application!.tradeLicenceID);
+            var floorColumnExists = await db.ExecuteScalarAsync<int>("SELECT CASE WHEN COL_LENGTH('dbo.Licence_Master', 'floorNumber') IS NULL THEN 0 ELSE 1 END");
+            var floorNumber = floorColumnExists == 1 ? await db.ExecuteScalarAsync<string?>("SELECT floorNumber FROM dbo.Licence_Master WHERE tradeLicenceID = @tradeLicenceId", new { tradeLicenceId }) : null;
 
             var master = await db.QueryFirstOrDefaultAsync(
                 @"SELECT m.applicantName, m.tradeName, m.mobileNumber, m.emailID, m.landLineNumber,
@@ -280,6 +282,7 @@ namespace Gba.TradeLicense.Api.Controllers
                     zonalClassificationName = master?.zonalClassificationName,
                     tradeTypeName,
                     landLineNumber = master?.landLineNumber,
+                    floorNumber,
                     licenceNumber = master?.licenceNumber,
                     newlicenceNumber = master?.newlicenceNumber
                 },
@@ -363,6 +366,10 @@ namespace Gba.TradeLicense.Api.Controllers
                    WHERE m.tradeLicenceID = @tradeLicenceId",
                 new { tradeLicenceId = temp.TradeLicenceID });
 
+            var masterTable = submitted ? "dbo.Licence_Master" : "dbo.Licence_Master_Temp";
+            var floorColumnExists = await db.ExecuteScalarAsync<int>("SELECT CASE WHEN COL_LENGTH(@tableName, 'floorNumber') IS NULL THEN 0 ELSE 1 END", new { tableName = masterTable });
+            var floorNumber = floorColumnExists == 1 ? await db.ExecuteScalarAsync<string?>($"SELECT floorNumber FROM {masterTable} WHERE tradeLicenceID = @tradeLicenceId", new { tradeLicenceId = temp.TradeLicenceID }) : null;
+            var powerDetails = await PowerHpStore.GetAsync(db, licenceApplicationId);
             var tradeTypeName = await db.ExecuteScalarAsync<string?>(
                 @"SELECT TOP 1 t.tradeTypeName FROM dbo.Licence_Application_Temp lat
                   JOIN dbo.Trade_Type t ON t.tradeTypeID = lat.tradeTypeID
@@ -483,9 +490,11 @@ namespace Gba.TradeLicense.Api.Controllers
                     zonalClassificationName = master?.zonalClassificationName,
                     tradeTypeName,
                     landLineNumber = master?.landLineNumber,
+                    floorNumber,
                     licenceNumber = master?.licenceNumber,
                     newlicenceNumber = master?.newlicenceNumber
                 },
+                powerDetails,
                 gba,
                 trades,
                 documents = documents

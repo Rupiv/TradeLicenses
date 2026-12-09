@@ -1,0 +1,120 @@
+===========================================================
+  GBA Trade License - Production Deploy (01-Dec-2026)
+  Target: https://gbatrade.karnataka.gov.in/gba/
+===========================================================
+
+STEP 1: DATABASE (run SQL scripts in order)
+-------------------------------------------
+Connect to the production SQL Server and run:
+
+  1. sql/fix_document_labels.sql
+     - Fixes document name labels showing blank in admin/officer pages
+
+  2. sql/fix_other_docs.sql
+     - Adds "Other Supporting Document" to Master_Document table
+
+  3. sql/fix_trade_duplication.sql
+     - Fixes duplicate rows in trade listing (JOIN fan-out in SP)
+
+  4. sql/GBA_LicenceValidity_Settings.sql
+     - Creates Admin_Settings table with default licence validity (1 year)
+
+  5. sql/fix_trade_licence_sp.sql  *** RUN THIS - fixes 500 error on new application ***
+     - Adds PIDNumber, khathaNumber, surveyNumber, floorNumber columns
+       to Licence_Master_Temp and Licence_Master tables
+     - Updates usp_TradeLicence_CRUD stored procedure to accept new fields
+
+
+STEP 2: BACKEND
+-------------------------------------------
+Copy all files from: backend/
+To server folder:    (wherever the API IIS application points)
+
+*** IMPORTANT: DO NOT overwrite appsettings.json on the server ***
+The server has production secrets (ConnectionString, JWT Key,
+ReCaptcha SecretKey, SMS credentials, Easebuzz keys).
+The deployed appsettings.json has empty placeholder values.
+
+Skip appsettings.json and appsettings.Development.json when copying.
+
+
+STEP 3: FRONTEND
+-------------------------------------------
+Copy all files from: frontend/browser/
+To server folder:    (wherever the /gba IIS application points)
+
+This includes web.config with SPA rewrite rules.
+
+
+STEP 4: RESTART
+-------------------------------------------
+Restart the API application pool in IIS after deploying.
+
+
+STEP 5: FIX STUCK PAYMENTS (after deploy)
+-------------------------------------------
+Payments are stuck at INITIATED/PENDING because the WAF/firewall
+blocks Easebuzz callbacks. After deploying the new backend:
+
+  1. Login as admin on the portal
+  2. Call reconcile API to sync all stuck payments with Easebuzz:
+
+     POST https://gbatrade.karnataka.gov.in/api/api/payment/reconcile
+
+     This checks each INITIATED payment against Easebuzz Transaction API
+     and updates the status. Payments confirmed as "success" on Easebuzz
+     will also trigger PAYMENT_SUCCESS so the application moves forward.
+
+  3. To reconcile a single payment:
+
+     POST https://gbatrade.karnataka.gov.in/api/api/payment/reconcile/{txnId}
+
+STEP 6: ASK SERVER TEAM TO WHITELIST EASEBUZZ
+-------------------------------------------
+The WAF/Sophos firewall is blocking Easebuzz payment callbacks.
+Ask the server team to whitelist incoming POST requests from
+Easebuzz servers to: /api/api/payment/payment-success
+
+Without this, every future payment will also get stuck.
+
+
+===========================================================
+  WHAT CHANGED (02-Dec-2026)
+===========================================================
+
+Backend:
+  - Payment reconcile endpoints (POST /api/payment/reconcile)
+    Admin-only: syncs stuck INITIATED/PENDING payments with Easebuzz
+  - ReCaptcha enable/disable toggle (ReCaptcha:Enabled in appsettings)
+  - CORS: Added gbatrade.karnataka.gov.in origin
+  - DapperRow serialization fix (User List was not showing)
+  - AdminSettingsController for licence validity settings
+  - LoginMasterController fix for user/role listing
+
+Frontend:
+  - Captcha disabled for production (CSP/WAF blocks Google reCAPTCHA)
+  - localStorage auto-save for new licence form (resume after logout)
+  - Google Maps API key updated for production
+  - Payment failed page 405 fix (web.config SPA fallback)
+  - PDF preview download (application + all documents as single PDF)
+  - PID Number / Khatha Number / Survey Number inputs in new licence form
+  - Payment Gateway Status: consistent table format across all pages
+  - Rupee symbol fix in PDF (Rs. instead of non-ASCII symbol)
+  - Build uses --configuration deploy (production captcha + /gba/ base href)
+
+Database:
+  - fix_trade_licence_sp.sql: PIDNumber, khathaNumber, surveyNumber,
+    floorNumber columns + updated usp_TradeLicence_CRUD SP
+  - Document labels SP fix (JOIN with Master_Document)
+  - Other Supporting Document added to Master_Document
+  - Trade listing duplication fix
+  - Admin_Settings table for licence validity
+
+Production appsettings.json changes needed:
+  - ReCaptcha:Enabled = false
+  - ReCaptcha:SecretKey = 6LetsjsuAAAAAJpMCyxI4oHhNCekBvN4Qm4IpodL
+
+Payment URLs (already configured in appsettings.json):
+  - SuccessUrl: https://gbatrade.karnataka.gov.in/api/api/payment/payment-success
+  - FailureUrl: https://gbatrade.karnataka.gov.in/api/api/payment/payment-success
+  - FrontendBaseUrl: https://gbatrade.karnataka.gov.in/gba

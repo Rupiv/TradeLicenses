@@ -64,4 +64,53 @@ public class AdminSettingsController : ControllerBase
     }
 
     public record ValidityRequest(int Years);
+
+    // ───── Session Timeout ─────
+
+    [HttpGet("session-timeout")]
+    public async Task<IActionResult> GetSessionTimeout()
+    {
+        await using var db = new SqlConnection(_cs);
+        var minutes = await db.ExecuteScalarAsync<int?>(
+            "SELECT TimeoutMinutes FROM dbo.Session_Timeout_Settings WHERE SettingsId = 1");
+
+        return Ok(new { minutes = minutes ?? 120 });
+    }
+
+    [HttpPut("session-timeout")]
+    public async Task<IActionResult> SetSessionTimeout([FromBody] SessionTimeoutRequest req)
+    {
+        if (req.Minutes < 15 || req.Minutes > 1440)
+            return BadRequest(new { message = "Session timeout must be between 15 and 1440 minutes (24 hours)." });
+
+        var callerId = Gba.TradeLicense.Api.Services.CallerAccess.CallerId(User) ?? 0;
+
+        await using var db = new SqlConnection(_cs);
+        await db.OpenAsync();
+
+        var exists = await db.ExecuteScalarAsync<int>(
+            "SELECT COUNT(1) FROM dbo.Session_Timeout_Settings WHERE SettingsId = 1");
+
+        if (exists > 0)
+        {
+            await db.ExecuteAsync(
+                @"UPDATE dbo.Session_Timeout_Settings
+                     SET TimeoutMinutes = @Minutes,
+                         ModifiedOn     = SYSUTCDATETIME(),
+                         ModifiedBy     = @ModifiedBy
+                   WHERE SettingsId = 1",
+                new { req.Minutes, ModifiedBy = callerId });
+        }
+        else
+        {
+            await db.ExecuteAsync(
+                @"INSERT INTO dbo.Session_Timeout_Settings (SettingsId, TimeoutMinutes, ModifiedBy)
+                  VALUES (1, @Minutes, @ModifiedBy)",
+                new { req.Minutes, ModifiedBy = callerId });
+        }
+
+        return Ok(new { minutes = req.Minutes });
+    }
+
+    public record SessionTimeoutRequest(int Minutes);
 }

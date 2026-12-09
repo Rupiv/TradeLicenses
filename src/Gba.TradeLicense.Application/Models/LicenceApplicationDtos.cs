@@ -35,6 +35,9 @@ public class MasterDocumentDto
 {
     public int DocumentID { get; set; }
     public string DocumentName { get; set; } = string.Empty;
+    public bool IsMandatory { get; set; } = true;
+    public bool IsActive { get; set; } = true;
+    public int SortOrder { get; set; }
 }
 
 // -------- SEARCH --------

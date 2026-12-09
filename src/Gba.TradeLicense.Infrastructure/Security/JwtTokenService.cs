@@ -19,7 +19,8 @@ public sealed class JwtTokenService
         int loginID,
         string loginName,
         string mobileNo,
-        string designation
+        string designation,
+        int? sessionMinutes = null
     )
     {
         var jwt = _config.GetSection("Jwt");
@@ -35,8 +36,8 @@ public sealed class JwtTokenService
             signingKey,
             SecurityAlgorithms.HmacSha256);
 
-        // 🔥 STRICT SESSION TIME (DEFAULT 15 MIN)
-        var minutes = int.TryParse(jwt["AccessTokenMinutes"], out var m) ? m : 15;
+        var minutes = sessionMinutes
+            ?? (int.TryParse(jwt["AccessTokenMinutes"], out var m) ? m : 120);
 
         var now = DateTime.UtcNow;
 

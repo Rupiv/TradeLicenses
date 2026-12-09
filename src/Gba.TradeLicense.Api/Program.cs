@@ -80,7 +80,8 @@ builder.Services.AddCors(options =>
     {
         policy.WithOrigins(
                 "http://localhost:4200",
-                "https://pickitover.com"
+                "https://pickitover.com",
+                "https://gbatrade.karnataka.gov.in"
             )
             .AllowAnyHeader()
             .AllowAnyMethod()
@@ -387,6 +388,7 @@ app.UseCors("CorsPolicy");
 app.UseRateLimiter();
 
 app.UseAuthentication();
+app.UseMiddleware<Gba.TradeLicense.Api.Services.RequestAuditMiddleware>();
 app.UseAuthorization();
 
 // --------------------------------------------------

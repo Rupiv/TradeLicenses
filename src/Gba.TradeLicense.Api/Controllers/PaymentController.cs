@@ -158,6 +158,18 @@ namespace Gba.TradeLicense.Api.Controllers
                 string.IsNullOrWhiteSpace(req.Phone))
                 return BadRequest(new { Message = "Applicant name, email and phone are required for payment" });
 
+            // Serialize payment initiation with draft deletion across API instances. The lock is
+            // held until the INITIATED audit record commits, not during the gateway network call.
+            using var con = new SqlConnection(_connectionString);
+            await con.OpenAsync();
+            using var paymentStart = con.BeginTransaction();
+            var lockResult = await con.ExecuteScalarAsync<int>(
+                @"DECLARE @result int; EXEC @result = sys.sp_getapplock @Resource = @resource,
+                     @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000;
+                  SELECT @result;", new { resource = $"trade-licence-payment-draft:{req.LicenceApplicationId}" }, paymentStart);
+            if (lockResult < 0)
+                return Conflict(new { Message = "This application is busy. Please try again." });
+
             // A trader pays only for their own draft (checked first, before anything about it is revealed)
             using (var owner = new SqlConnection(_connectionString))
             {
@@ -234,8 +246,6 @@ namespace Gba.TradeLicense.Api.Controllers
             // Easebuzz needs a unique txnid per attempt (a retry after failure must not reuse it)
             string txnid = $"GBA-TL-{req.LicenceApplicationId}-{DateTime.Now:yyMMddHHmmss}";
 
-            using var con = new SqlConnection(_connectionString);
-
             // 🔒 AUDIT LOG
             con.Execute("usp_Payment_Audit_Log", new
             {
@@ -246,7 +256,8 @@ namespace Gba.TradeLicense.Api.Controllers
                 PaymentStage = "INITIATED",
                 GatewayStatus = "PENDING",
                 RequestPayload = JsonConvert.SerializeObject(req)
-            }, commandType: CommandType.StoredProcedure);
+            }, transaction: paymentStart, commandType: CommandType.StoredProcedure);
+            paymentStart.Commit();
 
             // 1️⃣ initiateLink -> access key
             var link = await easebuzz.InitiatePaymentLinkAsync(
@@ -694,6 +705,294 @@ namespace Gba.TradeLicense.Api.Controllers
             }
         }
 
+        /* =========================================================
+           ADMIN: LIST ALL PAYMENTS FOR RECONCILIATION UI
+        ========================================================= */
+        [Services.StaffOnly]
+        [Services.AdminOnly]
+        [HttpGet("stuck-payments")]
+        public async Task<IActionResult> GetStuckPayments()
+        {
+            try
+            {
+                await using var db = new SqlConnection(_connectionString);
+                await db.OpenAsync();
+
+                var rows = (await db.QueryAsync(
+                    @"WITH Ranked AS (
+                          SELECT LicenceApplicationId, CorporationId, TxnId,
+                                 Amount, PaymentStage, GatewayStatus, CreatedOn,
+                                 ROW_NUMBER() OVER (PARTITION BY TxnId ORDER BY CreatedOn DESC) AS rn
+                          FROM dbo.Payment_Audit_Log
+                          WHERE ISNULL(IsActive, 1) = 1
+                      )
+                      SELECT r.LicenceApplicationId, r.CorporationId, r.TxnId,
+                             r.Amount, r.PaymentStage, r.GatewayStatus, r.CreatedOn
+                      FROM Ranked r
+                      LEFT JOIN dbo.Licence_Application_Temp t
+                          ON t.licenceApplicationID = r.LicenceApplicationId
+                      WHERE r.rn = 1
+                        AND NOT EXISTS (
+                            SELECT 1 FROM dbo.Licence_Application la
+                            WHERE la.tradeLicenceID = t.tradeLicenceID
+                              AND la.licenceApplicationStatusID = 2
+                        )
+                      ORDER BY r.CreatedOn DESC")).ToList();
+
+                var payments = rows.Select(r =>
+                {
+                    var d = (IDictionary<string, object>)r;
+                    return new
+                    {
+                        licenceApplicationId = Convert.ToInt64(d["LicenceApplicationId"]),
+                        corporationId = Convert.ToInt32(d["CorporationId"]),
+                        txnId = Convert.ToString(d["TxnId"]),
+                        amount = Convert.ToDecimal(d["Amount"]),
+                        paymentStage = Convert.ToString(d["PaymentStage"]),
+                        gatewayStatus = Convert.ToString(d["GatewayStatus"]),
+                        createdOn = d["CreatedOn"] is DateTime dt ? dt.ToString("yyyy-MM-ddTHH:mm:ss") : null
+                    };
+                }).ToList();
+
+                return Ok(new { payments });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "GetStuckPayments failed");
+                return StatusCode(500, new { message = ex.Message, stackTrace = ex.StackTrace });
+            }
+        }
+
+        /* =========================================================
+           ADMIN: RECONCILE STUCK PAYMENTS
+           Queries Easebuzz for all INITIATED/PENDING payments and
+           updates the ones that actually succeeded (or failed).
+           Also runs PAYMENT_SUCCESS + FINAL_SUBMIT for newly
+           confirmed payments so the application moves forward.
+        ========================================================= */
+        [Services.StaffOnly]
+        [Services.AdminOnly]
+        [HttpPost("reconcile")]
+        public async Task<IActionResult> ReconcilePayments()
+        {
+            try
+            {
+                await using var db = new SqlConnection(_connectionString);
+                await db.OpenAsync();
+
+                var stuck = (await db.QueryAsync(
+                    @"SELECT p.LicenceApplicationId, p.CorporationId, p.TxnId, p.Amount
+                      FROM dbo.Payment_Audit_Log p
+                      INNER JOIN dbo.Licence_Application_Temp t
+                          ON t.licenceApplicationID = p.LicenceApplicationId
+                      WHERE p.PaymentStage = 'INITIATED' AND p.GatewayStatus = 'PENDING'
+                        AND ISNULL(p.IsActive, 1) = 1
+                        AND NOT EXISTS (
+                            SELECT 1 FROM dbo.Payment_Audit_Log s
+                            WHERE s.TxnId = p.TxnId AND s.PaymentStage = 'SUCCESS'
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1 FROM dbo.Licence_Application la
+                            WHERE la.tradeLicenceID = t.tradeLicenceID
+                              AND la.licenceApplicationStatusID = 2
+                        )
+                      ORDER BY p.CreatedOn DESC")).ToList();
+
+                var results = new List<object>();
+
+                foreach (var row in stuck)
+                {
+                    var dict = (IDictionary<string, object>)row;
+                    string txnId = Convert.ToString(dict["TxnId"])!;
+                    int corpId = Convert.ToInt32(dict["CorporationId"]);
+                    long appId = Convert.ToInt64(dict["LicenceApplicationId"]);
+                    decimal amount = Convert.ToDecimal(dict["Amount"]);
+
+                    try
+                    {
+                        var cfg = GetGatewayConfig(corpId);
+                        var easebuzz = new Easebuzz(cfg.Salt, cfg.Key, cfg.Env);
+                        string response = await easebuzz.RetrieveTransactionV21Async(txnId);
+                        var gatewayStatus = Easebuzz.ReadTransactionStatus(response);
+
+                        if (gatewayStatus == null)
+                        {
+                            results.Add(new { txnId, appId, action = "skipped", reason = "no transaction found on gateway" });
+                            continue;
+                        }
+
+                        await db.ExecuteAsync("usp_Payment_Audit_Log", new
+                        {
+                            LicenceApplicationId = appId,
+                            CorporationId = corpId,
+                            TxnId = txnId,
+                            Amount = amount,
+                            PaymentStage = gatewayStatus.ToUpper(),
+                            GatewayStatus = gatewayStatus,
+                            ResponsePayload = response
+                        }, commandType: CommandType.StoredProcedure);
+
+                        if (gatewayStatus.Equals("success", StringComparison.OrdinalIgnoreCase))
+                        {
+                            await db.ExecuteAsync("usp_LicenceApplication_CRUD",
+                                new { Action = "PAYMENT_SUCCESS", licenceApplicationID = appId },
+                                commandType: CommandType.StoredProcedure);
+
+                            var (submitted, submitDetails) = await TryCompleteSubmissionAsync(db, appId);
+                            results.Add(new { txnId, appId, action = "updated", gatewayStatus, submitted, submitDetails });
+                        }
+                        else
+                        {
+                            results.Add(new { txnId, appId, action = "updated", gatewayStatus });
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Reconcile failed for txnid {TxnId}", txnId);
+                        results.Add(new { txnId, appId, action = "error", reason = ex.Message });
+                    }
+                }
+
+                return Ok(new { TotalStuck = stuck.Count, Results = results });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "ReconcilePayments failed");
+                return StatusCode(500, new { Message = ex.Message, StackTrace = ex.StackTrace });
+            }
+        }
+
+        /* =========================================================
+           ADMIN: RECONCILE SINGLE PAYMENT BY TXNID
+        ========================================================= */
+        [Services.StaffOnly]
+        [Services.AdminOnly]
+        [HttpPost("reconcile/{txnId}")]
+        public async Task<IActionResult> ReconcileSingle(string txnId)
+        {
+            try
+            {
+                await using var db = new SqlConnection(_connectionString);
+                await db.OpenAsync();
+
+                var row = (await db.QueryFirstOrDefaultAsync(
+                    @"SELECT TOP 1 p.LicenceApplicationId, p.CorporationId, p.TxnId, p.Amount
+                      FROM dbo.Payment_Audit_Log p
+                      WHERE p.TxnId = @txnId AND p.PaymentStage = 'INITIATED'
+                        AND ISNULL(p.IsActive, 1) = 1
+                        AND NOT EXISTS (
+                            SELECT 1 FROM dbo.Payment_Audit_Log s
+                            WHERE s.TxnId = p.TxnId AND s.PaymentStage = 'SUCCESS'
+                        )",
+                    new { txnId }));
+
+                if (row == null)
+                    return NotFound(new { Message = $"No INITIATED payment found for txnid {txnId} (or already reconciled as SUCCESS)" });
+
+                var dict = (IDictionary<string, object>)row;
+                int corpId = Convert.ToInt32(dict["CorporationId"]);
+                long appId = Convert.ToInt64(dict["LicenceApplicationId"]);
+                decimal amount = Convert.ToDecimal(dict["Amount"]);
+
+                var cfg = GetGatewayConfig(corpId);
+                var easebuzz = new Easebuzz(cfg.Salt, cfg.Key, cfg.Env);
+                string response = await easebuzz.RetrieveTransactionV21Async(txnId);
+                var gatewayStatus = Easebuzz.ReadTransactionStatus(response);
+
+                if (gatewayStatus == null)
+                    return Ok(new { txnId, appId, action = "no_change", reason = "Transaction not found on Easebuzz" });
+
+                await db.ExecuteAsync("usp_Payment_Audit_Log", new
+                {
+                    LicenceApplicationId = appId,
+                    CorporationId = corpId,
+                    TxnId = txnId,
+                    Amount = amount,
+                    PaymentStage = gatewayStatus.ToUpper(),
+                    GatewayStatus = gatewayStatus,
+                    ResponsePayload = response
+                }, commandType: CommandType.StoredProcedure);
+
+                bool submitted = false;
+                string submitDetails = "";
+                if (gatewayStatus.Equals("success", StringComparison.OrdinalIgnoreCase))
+                {
+                    await db.ExecuteAsync("usp_LicenceApplication_CRUD",
+                        new { Action = "PAYMENT_SUCCESS", licenceApplicationID = appId },
+                        commandType: CommandType.StoredProcedure);
+
+                    (submitted, submitDetails) = await TryCompleteSubmissionAsync(db, appId);
+                }
+
+                return Ok(new { txnId, appId, action = "updated", gatewayStatus, submitted, submitDetails, GatewayResponse = JObject.Parse(response) });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "ReconcileSingle failed for txnid {TxnId}", txnId);
+                return StatusCode(500, new { Message = ex.Message, StackTrace = ex.StackTrace });
+            }
+        }
+
+        /* =========================================================
+           ADMIN: FIX PAID BUT NOT SUBMITTED
+           Finds payments marked SUCCESS but application never got
+           FINAL_SUBMIT (no row in Licence_Application).
+        ========================================================= */
+        [Services.StaffOnly]
+        [Services.AdminOnly]
+        [HttpPost("fix-submitted")]
+        public async Task<IActionResult> FixPaidNotSubmitted()
+        {
+            try
+            {
+                await using var db = new SqlConnection(_connectionString);
+                await db.OpenAsync();
+
+                var paidRows = (await db.QueryAsync(
+                    @"SELECT DISTINCT p.LicenceApplicationId
+                      FROM dbo.Payment_Audit_Log p
+                      INNER JOIN dbo.Licence_Application_Temp t
+                          ON t.licenceApplicationID = p.LicenceApplicationId
+                      WHERE p.PaymentStage = 'SUCCESS'
+                        AND ISNULL(p.IsActive, 1) = 1
+                        AND NOT EXISTS (
+                            SELECT 1 FROM dbo.Licence_Application la
+                            WHERE la.tradeLicenceID = t.tradeLicenceID
+                              AND la.licenceApplicationStatusID = 2
+                        )")).ToList();
+
+                var results = new List<object>();
+
+                foreach (var row in paidRows)
+                {
+                    var dict = (IDictionary<string, object>)row;
+                    long appId = Convert.ToInt64(dict["LicenceApplicationId"]);
+
+                    try
+                    {
+                        await db.ExecuteAsync("usp_LicenceApplication_CRUD",
+                            new { Action = "PAYMENT_SUCCESS", licenceApplicationID = appId },
+                            commandType: CommandType.StoredProcedure);
+
+                        var (submitted, submitDetails) = await TryCompleteSubmissionAsync(db, appId);
+                        results.Add(new { appId, action = submitted ? "submitted" : "failed", submitted, submitDetails });
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "FixPaidNotSubmitted failed for appId {AppId}", appId);
+                        results.Add(new { appId, action = "error", submitted = false, reason = ex.Message });
+                    }
+                }
+
+                return Ok(new { TotalFound = paidRows.Count, Results = results });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "FixPaidNotSubmitted failed");
+                return StatusCode(500, new { message = ex.Message });
+            }
+        }
+
         [HttpGet("decrypt-payment")]
         public IActionResult DecryptPayment(string data, string key, string iv)
         {
@@ -722,5 +1021,163 @@ namespace Gba.TradeLicense.Api.Controllers
             }
         }
 
+        /* =========================================================
+           ADMIN: FORCE-SUBMIT A SINGLE APPLICATION
+           Runs PAYMENT_SUCCESS + FINAL_SUBMIT for one application
+           with full diagnostic output so the admin can see exactly
+           what happened.
+        ========================================================= */
+        [Services.StaffOnly]
+        [Services.AdminOnly]
+        [HttpPost("force-submit/{licenceApplicationId:long}")]
+        public async Task<IActionResult> ForceSubmitApplication(long licenceApplicationId)
+        {
+            try
+            {
+                await using var db = new SqlConnection(_connectionString);
+                await db.OpenAsync();
+
+                var (submitted, details) = await TryCompleteSubmissionAsync(db, licenceApplicationId, diagnostics: true);
+
+                return Ok(new { licenceApplicationId, submitted, details });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "ForceSubmitApplication failed for appId {AppId}", licenceApplicationId);
+                return StatusCode(500, new { message = ex.Message, stackTrace = ex.StackTrace });
+            }
+        }
+
+        private async Task<(bool submitted, string details)> TryCompleteSubmissionAsync(
+            SqlConnection db, long licenceApplicationId, bool diagnostics = false)
+        {
+            try
+            {
+                // Check temp table FIRST — a draft waiting to be submitted
+                var temp = await db.QueryFirstOrDefaultAsync(
+                    @"SELECT TOP 1 tradeLicenceID, receiptNumber, licenceApplicationStatusID
+                      FROM dbo.Licence_Application_Temp WHERE licenceApplicationID = @id",
+                    new { id = licenceApplicationId });
+
+                if (temp == null)
+                    return (false, "Not found in Licence_Application_Temp — no draft to submit. The user may need to re-apply.");
+
+                var tempDict = (IDictionary<string, object>)temp;
+                long tradeLicenceID = Convert.ToInt64(tempDict["tradeLicenceID"]);
+                string? receiptNumber = tempDict.ContainsKey("receiptNumber") ? Convert.ToString(tempDict["receiptNumber"]) : null;
+                int tempStatusId = Convert.ToInt32(tempDict["licenceApplicationStatusID"]);
+
+                // ALWAYS check if already submitted (by tradeLicenceID, not temp ID)
+                // FINAL_SUBMIT creates a NEW licenceApplicationID, so we must check by tradeLicenceID
+                var existing = await db.QueryFirstOrDefaultAsync(
+                    @"SELECT TOP 1 licenceApplicationID, applicationNumber
+                      FROM dbo.Licence_Application
+                      WHERE tradeLicenceID = @tid AND licenceApplicationStatusID = 2
+                      ORDER BY applicationSubmitDate DESC",
+                    new { tid = tradeLicenceID });
+
+                if (existing != null)
+                {
+                    var eDict = (IDictionary<string, object>)existing;
+                    return (true, $"Already submitted as {Convert.ToString(eDict["applicationNumber"])} (appID={Convert.ToInt64(eDict["licenceApplicationID"])})");
+                }
+
+                // Set receipt number if missing (PAYMENT_SUCCESS SP sets it)
+                if (string.IsNullOrWhiteSpace(receiptNumber))
+                {
+                    _logger.LogWarning("AppId {AppId} has no receiptNumber — running PAYMENT_SUCCESS first", (long)licenceApplicationId);
+                    try
+                    {
+                        await db.ExecuteAsync("usp_LicenceApplication_CRUD",
+                            new { Action = "PAYMENT_SUCCESS", licenceApplicationID = licenceApplicationId },
+                            commandType: CommandType.StoredProcedure);
+                    }
+                    catch (SqlException ex) when (ex.Number == 50010)
+                    {
+                        // "Payment already completed" — receipt already set, safe to continue
+                    }
+                }
+
+                // Step 1: Promote trade licence from temp to master
+                var inMaster = await db.ExecuteScalarAsync<int>(
+                    "SELECT COUNT(1) FROM dbo.Licence_Master WHERE tradeLicenceID = @id",
+                    new { id = tradeLicenceID }) > 0;
+
+                if (!inMaster)
+                {
+                    var inTemp = await db.ExecuteScalarAsync<int>(
+                        "SELECT COUNT(1) FROM dbo.Licence_Master_Temp WHERE tradeLicenceID = @id",
+                        new { id = tradeLicenceID }) > 0;
+                    if (!inTemp)
+                        return (false, $"tradeLicenceID={tradeLicenceID} not found in Licence_Master or Licence_Master_Temp");
+
+                    var copied = await db.QueryFirstOrDefaultAsync<dynamic>(
+                        "usp_TradeLicence_CRUD",
+                        new { Action = "FINAL_SUBMIT", tradeLicenceID },
+                        commandType: CommandType.StoredProcedure);
+
+                    if (copied?.tradeLicenceID != null)
+                    {
+                        var newId = Convert.ToInt64(copied.tradeLicenceID);
+                        await db.ExecuteAsync(
+                            "UPDATE dbo.Licence_Application_Temp SET tradeLicenceID = @newId WHERE tradeLicenceID = @oldId",
+                            new { newId, oldId = tradeLicenceID });
+                        await _gba.PromoteDraftAsync(tradeLicenceID, newId);
+                        tradeLicenceID = newId;
+                    }
+                    else
+                    {
+                        return (false, $"usp_TradeLicence_CRUD FINAL_SUBMIT returned null tradeLicenceID for tradeLicenceID={tradeLicenceID}");
+                    }
+                }
+
+                // Step 2: Run FINAL_SUBMIT on the application (creates NEW licenceApplicationID)
+                try
+                {
+                    var result = await db.QueryFirstOrDefaultAsync<dynamic>("usp_LicenceApplication_CRUD",
+                        new { Action = "FINAL_SUBMIT", licenceApplicationID = licenceApplicationId },
+                        commandType: CommandType.StoredProcedure);
+                }
+                catch (SqlException ex) when (ex.Number == 50001)
+                {
+                    // "Application already finally submitted" — race condition caught by SP
+                    var dup = await db.QueryFirstOrDefaultAsync(
+                        @"SELECT TOP 1 licenceApplicationID, applicationNumber
+                          FROM dbo.Licence_Application
+                          WHERE tradeLicenceID = @tid AND licenceApplicationStatusID = 2
+                          ORDER BY applicationSubmitDate DESC",
+                        new { tid = tradeLicenceID });
+                    if (dup != null)
+                    {
+                        var dDict = (IDictionary<string, object>)dup;
+                        return (true, $"Already submitted as {Convert.ToString(dDict["applicationNumber"])} (appID={Convert.ToInt64(dDict["licenceApplicationID"])})");
+                    }
+                    return (true, "Already submitted (SP error 50001)");
+                }
+
+                // The SP creates a NEW row in Licence_Application with the same tradeLicenceID
+                var check = await db.QueryFirstOrDefaultAsync(
+                    @"SELECT TOP 1 licenceApplicationID, applicationNumber
+                      FROM dbo.Licence_Application
+                      WHERE tradeLicenceID = @tid
+                      ORDER BY applicationSubmitDate DESC",
+                    new { tid = tradeLicenceID });
+
+                if (check != null)
+                {
+                    var cDict = (IDictionary<string, object>)check;
+                    var appNo = Convert.ToString(cDict["applicationNumber"]);
+                    var newAppId = Convert.ToInt64(cDict["licenceApplicationID"]);
+                    return (true, $"Successfully submitted as {appNo} (new appID={newAppId})");
+                }
+                else
+                    return (false, "FINAL_SUBMIT ran but no row found in Licence_Application for this tradeLicenceID — SP may have failed silently");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "TryCompleteSubmissionAsync failed for appId {AppId}", licenceApplicationId);
+                return (false, $"Exception: {ex.Message}");
+            }
+        }
     }
 }

@@ -1,4 +1,16 @@
--- Fix: JOIN Master_Document in GET action so documentName label is returned to the frontend
+-- Step 1: Add DocumentDescription column if it does not exist on production
+IF NOT EXISTS (
+    SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS
+    WHERE TABLE_NAME = 'Licence_Application_Document'
+      AND COLUMN_NAME = 'DocumentDescription'
+)
+BEGIN
+    ALTER TABLE dbo.Licence_Application_Document
+    ADD DocumentDescription VARCHAR(200) NULL;
+END
+GO
+
+-- Step 2: Fix SP - JOIN Master_Document in GET action so documentName label is returned
 ALTER PROCEDURE [dbo].[usp_LicenceApplication_Document_CRUD]
 (
     @Action                  VARCHAR(30),

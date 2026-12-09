@@ -39,6 +39,21 @@ namespace Gba.TradeLicense.Api.Controllers.Master
             return Ok(list);
         }
 
+        // ================= GET ACTIVE (public, used by new-licence form) =================
+        [HttpGet("active")]
+        public async Task<IActionResult> GetActive()
+        {
+            using var db = CreateConnection();
+
+            var list = await db.QueryAsync<MasterDocumentDto>(
+                "usp_MasterDocument_CRUD",
+                new { Action = "GET_ALL_ACTIVE" },
+                commandType: CommandType.StoredProcedure
+            );
+
+            return Ok(list);
+        }
+
         // ================= GET BY ID =================
         [HttpGet("{id:int}")]
         public async Task<IActionResult> GetById(int id)
@@ -58,6 +73,7 @@ namespace Gba.TradeLicense.Api.Controllers.Master
         }
 
         // ================= INSERT =================
+        [Microsoft.AspNetCore.Authorization.Authorize]
         [HttpPost]
         public async Task<IActionResult> Insert([FromBody] MasterDocumentDto dto)
         {
@@ -68,7 +84,10 @@ namespace Gba.TradeLicense.Api.Controllers.Master
                 new
                 {
                     Action = "INSERT",
-                    dto.DocumentName
+                    dto.DocumentName,
+                    dto.IsMandatory,
+                    dto.IsActive,
+                    dto.SortOrder
                 },
                 commandType: CommandType.StoredProcedure
             );
@@ -77,6 +96,7 @@ namespace Gba.TradeLicense.Api.Controllers.Master
         }
 
         // ================= UPDATE =================
+        [Microsoft.AspNetCore.Authorization.Authorize]
         [HttpPut("{id:int}")]
         public async Task<IActionResult> Update(int id, [FromBody] MasterDocumentDto dto)
         {
@@ -88,7 +108,10 @@ namespace Gba.TradeLicense.Api.Controllers.Master
                 {
                     Action = "UPDATE",
                     DocumentID = id,
-                    dto.DocumentName
+                    dto.DocumentName,
+                    dto.IsMandatory,
+                    dto.IsActive,
+                    dto.SortOrder
                 },
                 commandType: CommandType.StoredProcedure
             );
@@ -97,6 +120,7 @@ namespace Gba.TradeLicense.Api.Controllers.Master
         }
 
         // ================= DELETE =================
+        [Microsoft.AspNetCore.Authorization.Authorize]
         [HttpDelete("{id:int}")]
         public async Task<IActionResult> Delete(int id)
         {

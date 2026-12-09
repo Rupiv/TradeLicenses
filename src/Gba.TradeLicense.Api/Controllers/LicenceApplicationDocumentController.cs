@@ -164,8 +164,12 @@ namespace Gba.TradeLicense.Api.Controllers
 
             if (!string.IsNullOrWhiteSpace(model.DocumentDescription))
             {
+                // SCOPE_IDENTITY() is returned by SQL Server as decimal, so an unbox to int?
+                // throws after the document has already been inserted. Convert numeric values instead.
+                var returnedId = spResult is IDictionary<string, object> row
+                    ? row.Values.FirstOrDefault() : null;
                 var docId = model.ApplicationDocumentID
-                    ?? (spResult != null ? (int?)((IDictionary<string, object>)spResult).Values.FirstOrDefault() : null);
+                    ?? (returnedId == null || returnedId is DBNull ? (int?)null : Convert.ToInt32(returnedId));
                 if (docId != null)
                 {
                     try

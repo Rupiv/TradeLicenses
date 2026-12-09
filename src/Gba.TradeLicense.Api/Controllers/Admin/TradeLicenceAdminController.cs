@@ -41,9 +41,14 @@ namespace TradeLicence.API.Controllers
      int? licenceApplicationId,
      string? applicationNumber,
      int? corporationId,
+     DateTime? fromDate,
+     DateTime? toDate,
      int pageNumber = 1,
      int pageSize = 10)
         {
+            if (fromDate.HasValue && toDate.HasValue && fromDate.Value.Date > toDate.Value.Date)
+                return BadRequest(new { message = "From date must be on or before to date." });
+
             if (pageNumber < 1) pageNumber = 1;
             if (pageSize <= 0) pageSize = 10;
             if (pageSize > 100) pageSize = 100;
@@ -87,6 +92,8 @@ namespace TradeLicence.API.Controllers
             parameters.Add("@WardID", wardId);
             parameters.Add("@LicenceApplicationID", licenceApplicationId);
             parameters.Add("@ApplicationNumber", applicationNumber);
+            if (fromDate.HasValue) parameters.Add("@FromDate", fromDate.Value.Date);
+            if (toDate.HasValue) parameters.Add("@ToDate", toDate.Value.Date);
             // Only sent when used: the parameter exists once GBA_StoredProcedure_Updates.sql has run
             if (corporationId != null)
                 parameters.Add("@CorporationID", corporationId);

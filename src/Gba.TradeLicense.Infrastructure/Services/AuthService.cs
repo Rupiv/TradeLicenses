@@ -25,6 +25,20 @@ public sealed class AuthService : IAuthService
 
     private IDbConnection CreateConnection()
         => new SqlConnection(_connStr);
+
+    private async Task<int?> GetSessionTimeoutAsync(IDbConnection db)
+    {
+        try
+        {
+            return await db.ExecuteScalarAsync<int?>(
+                "SELECT TimeoutMinutes FROM dbo.Session_Timeout_Settings WHERE SettingsId = 1");
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public async Task<LoginResult> LoginUserByMobileAsync(
     string mobileNumber,
     CancellationToken ct)
@@ -51,12 +65,14 @@ public sealed class AuthService : IAuthService
             );
         }
 
-        // 🔐 FORCE DESIGNATION AS TRADE_OWNER
+        var timeout = await GetSessionTimeoutAsync(db);
+
         var token = _jwt.CreateAccessToken(
             user.UserID,
             user.FullName,
             user.MobileNumber,
-            "TRADE_OWNER"
+            "TRADE_OWNER",
+            timeout
         );
 
         return new LoginResult(
@@ -109,12 +125,14 @@ public sealed class AuthService : IAuthService
             );
         }
 
-        // 🔐 CREATE JWT (MATCHES EXISTING HELPER SIGNATURE)
+        var timeout = await GetSessionTimeoutAsync(db);
+
         var token = _jwt.CreateAccessToken(
-            result.UserID,                    // loginID
-            result.FullName,                  // loginName
-            result.MobileNumber,              // mobile
-            result.UserDesignationName        // designation (role)
+            result.UserID,
+            result.FullName,
+            result.MobileNumber,
+            result.UserDesignationName,
+            timeout
         );
 
         return new LoginResult(
@@ -179,12 +197,15 @@ public sealed class AuthService : IAuthService
             );
         }
 
+        var timeout = await GetSessionTimeoutAsync(db);
+
         var token = _jwt.CreateAccessToken(
-      result.loginID,
-      result.LoginName,
-      result.MobileNo,
-      ""
-  );
+            result.loginID,
+            result.LoginName,
+            result.MobileNo,
+            "",
+            timeout
+        );
 
         return new OtpVerifyResult(
             Success: true,
