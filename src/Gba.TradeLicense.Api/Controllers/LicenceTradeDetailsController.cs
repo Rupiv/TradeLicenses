@@ -66,6 +66,8 @@ public class LicenceTradeDetailsController : ControllerBase
      [FromBody] LicenceTradeDetailsUpsertDto dto,
      CancellationToken ct)
     {
+        try
+        {
         using var db = CreateConnection();
         if (!await MayAccess(db, dto.LicenceApplicationID))
             return Forbid();
@@ -85,6 +87,11 @@ public class LicenceTradeDetailsController : ControllerBase
         );
 
         return Ok(new { LicenceTradeDetailsID = id });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { Message = Gba.TradeLicense.Api.Services.CallerAccess.SafeDbMessage(ex, "Failed to save trade details. Please try again.") });
+        }
     }
 
     // The client data-centre firewall blocks any URL with a "/temp/<more>" path; the "draft/..."
@@ -175,6 +182,8 @@ public class LicenceTradeDetailsController : ControllerBase
     [HttpDelete("draft/{id:long}")]
     public async Task<IActionResult> DeleteTemp(long id, [FromQuery] long licenceApplicationId, CancellationToken ct)
     {
+        try
+        {
         using var db = CreateConnection();
         if (await RefuseRowChangeAsync(db, licenceApplicationId, id) is IActionResult refused)
             return refused;
@@ -190,6 +199,11 @@ public class LicenceTradeDetailsController : ControllerBase
         );
 
         return Ok(new { Deleted = true });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { Message = Gba.TradeLicense.Api.Services.CallerAccess.SafeDbMessage(ex, "Failed to remove trade detail. Please try again.") });
+        }
     }
 
     // ================= GET TEMP BY APPLICATION ID =================

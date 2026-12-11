@@ -14,6 +14,7 @@ using System.Data;
 using System.Globalization;
 using System.Linq;
 using System.Security.Cryptography;
+using System.Text.RegularExpressions;
 
 namespace Gba.TradeLicense.Api.Controllers
 {
@@ -158,8 +159,13 @@ namespace Gba.TradeLicense.Api.Controllers
                 string.IsNullOrWhiteSpace(req.Phone))
                 return BadRequest(new { Message = "Applicant name, email and phone are required for payment" });
 
+            if (!Regex.IsMatch(req.Email.Trim(), @"^[^@\s]+@[^@\s]+\.[^@\s]+$"))
+                return BadRequest(new { Message = "Please enter a valid email address (e.g. name@example.com)" });
+
             // Serialize payment initiation with draft deletion across API instances. The lock is
             // held until the INITIATED audit record commits, not during the gateway network call.
+            try
+            {
             using var con = new SqlConnection(_connectionString);
             await con.OpenAsync();
             using var paymentStart = con.BeginTransaction();
@@ -300,6 +306,12 @@ namespace Gba.TradeLicense.Api.Controllers
                 // kept so an older frontend build (which submits this form) still works
                 Html = $"<form id=\"PostForm\" name=\"PostForm\" action=\"{paymentUrl}\" method=\"GET\"></form>"
             });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Payment initiation failed for application {Id}", req.LicenceApplicationId);
+                return BadRequest(new { Message = "Payment could not be started. Please try again or contact support." });
+            }
         }
 
         /* =========================================================

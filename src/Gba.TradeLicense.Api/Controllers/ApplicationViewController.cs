@@ -600,5 +600,167 @@ namespace Gba.TradeLicense.Api.Controllers
                 return BadRequest(new { Message = "Could not submit the application: " + CallerAccess.SafeDbMessage(ex, "please try again or contact support.") });
             }
         }
+
+        // =====================================================================
+        // STAFF UPDATE APPLICATION DETAILS (Health Supervisor edits on inspection page)
+        // =====================================================================
+        [HttpPut("submitted/{licenceApplicationId:long}/staff-update")]
+        [StaffOnly]
+        public async Task<IActionResult> StaffUpdateApplication(long licenceApplicationId, [FromBody] StaffApplicationUpdateDto dto)
+        {
+            using var db = new SqlConnection(_connStr);
+
+            var la = await db.QueryFirstOrDefaultAsync<(long LoginID, long TradeLicenceID)>(
+                @"SELECT CAST(loginID AS BIGINT), CAST(tradeLicenceID AS BIGINT)
+                  FROM dbo.Licence_Application WHERE licenceApplicationID = @licenceApplicationId",
+                new { licenceApplicationId });
+            if (la.TradeLicenceID == 0)
+                return NotFound(new { Message = "Application not found." });
+
+            if (!await CallerAccess.OfficerMayAccessAsync(db, User, licenceApplicationId, ApplicationIdKind.Submitted))
+                return Forbid();
+
+            try
+            {
+                db.Open();
+                using var tx = db.BeginTransaction();
+
+                // 1) Update Licence_Master (applicant, address, property details)
+                var floorCol = await db.ExecuteScalarAsync<int>(
+                    "SELECT CASE WHEN COL_LENGTH('dbo.Licence_Master', 'floorNumber') IS NULL THEN 0 ELSE 1 END",
+                    transaction: tx);
+                var floorSet = floorCol == 1 ? ", floorNumber = @FloorNumber" : "";
+
+                await db.ExecuteAsync(
+                    $@"UPDATE dbo.Licence_Master SET
+                          applicantName = @ApplicantName,
+                          tradeName = @TradeName,
+                          doorNumber = @DoorNumber{floorSet},
+                          address1 = @Address1,
+                          address2 = @Address2,
+                          address3 = @Address3,
+                          street = @Street,
+                          pincode = @Pincode,
+                          emailID = @EmailID,
+                          landLineNumber = @LandLineNumber,
+                          PIDNumber = @PIDNumber,
+                          khathaNumber = @KhathaNumber,
+                          surveyNumber = @SurveyNumber
+                       WHERE tradeLicenceID = @tradeLicenceId",
+                    new
+                    {
+                        dto.ApplicantName,
+                        dto.TradeName,
+                        dto.DoorNumber,
+                        dto.FloorNumber,
+                        dto.Address1,
+                        dto.Address2,
+                        dto.Address3,
+                        dto.Street,
+                        dto.Pincode,
+                        dto.EmailID,
+                        dto.LandLineNumber,
+                        dto.PIDNumber,
+                        dto.KhathaNumber,
+                        dto.SurveyNumber,
+                        tradeLicenceId = la.TradeLicenceID
+                    }, tx);
+
+                // 2) Update Licence_Application (BESCOM, GST, PAN)
+                await db.ExecuteAsync(
+                    @"UPDATE dbo.Licence_Application SET
+                          bescomRRNumber = @BescomRRNumber,
+                          GSTNumber = @GSTNumber,
+                          PANNumber = @PANNumber
+                       WHERE licenceApplicationID = @licenceApplicationId",
+                    new
+                    {
+                        dto.BescomRRNumber,
+                        dto.GSTNumber,
+                        dto.PANNumber,
+                        licenceApplicationId
+                    }, tx);
+
+                // 3) Update power HP (stored against the draft id in Licence_Application_PowerHP)
+                if (dto.PowerHP != null || dto.GeneratorHP != null)
+                {
+                    var draftId = await db.ExecuteScalarAsync<long?>(
+                        @"SELECT TOP 1 t.licenceApplicationID
+                          FROM dbo.Licence_Application_Temp t
+                          WHERE t.tradeLicenceID = @tradeLicenceId AND t.loginID = @loginId
+                          ORDER BY t.licenceApplicationID DESC",
+                        new { tradeLicenceId = la.TradeLicenceID, loginId = la.LoginID }, tx);
+                    if (draftId != null)
+                        await PowerHpStore.SaveAsync(db, draftId.Value, dto.PowerHP, dto.GeneratorHP, CallerId(), tx);
+                }
+
+                // 4) Also sync Licence_Master_Temp if it still exists (keeps both tables in sync)
+                await db.ExecuteAsync(
+                    $@"UPDATE dbo.Licence_Master_Temp SET
+                          applicantName = @ApplicantName,
+                          tradeName = @TradeName,
+                          doorNumber = @DoorNumber{floorSet},
+                          address1 = @Address1,
+                          address2 = @Address2,
+                          address3 = @Address3,
+                          street = @Street,
+                          pincode = @Pincode,
+                          emailID = @EmailID,
+                          landLineNumber = @LandLineNumber,
+                          PIDNumber = @PIDNumber,
+                          khathaNumber = @KhathaNumber,
+                          surveyNumber = @SurveyNumber
+                       WHERE tradeLicenceID = @tradeLicenceId",
+                    new
+                    {
+                        dto.ApplicantName,
+                        dto.TradeName,
+                        dto.DoorNumber,
+                        dto.FloorNumber,
+                        dto.Address1,
+                        dto.Address2,
+                        dto.Address3,
+                        dto.Street,
+                        dto.Pincode,
+                        dto.EmailID,
+                        dto.LandLineNumber,
+                        dto.PIDNumber,
+                        dto.KhathaNumber,
+                        dto.SurveyNumber,
+                        tradeLicenceId = la.TradeLicenceID
+                    }, tx);
+
+                tx.Commit();
+
+                return Ok(new { Updated = true });
+            }
+            catch (Exception ex)
+            {
+                return BadRequest(new { Message = CallerAccess.SafeDbMessage(ex, "Failed to update application details. Please try again.") });
+            }
+        }
+
+        public class StaffApplicationUpdateDto
+        {
+            public string? ApplicantName { get; set; }
+            public string? TradeName { get; set; }
+            public string? DoorNumber { get; set; }
+            public string? FloorNumber { get; set; }
+            public string? Address1 { get; set; }
+            public string? Address2 { get; set; }
+            public string? Address3 { get; set; }
+            public string? Street { get; set; }
+            public string? Pincode { get; set; }
+            public string? EmailID { get; set; }
+            public string? LandLineNumber { get; set; }
+            public string? PIDNumber { get; set; }
+            public string? KhathaNumber { get; set; }
+            public string? SurveyNumber { get; set; }
+            public string? BescomRRNumber { get; set; }
+            public string? GSTNumber { get; set; }
+            public string? PANNumber { get; set; }
+            public decimal? PowerHP { get; set; }
+            public decimal? GeneratorHP { get; set; }
+        }
     }
 }

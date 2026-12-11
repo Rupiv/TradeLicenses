@@ -136,6 +136,8 @@ namespace Gba.TradeLicense.Api.Controllers
                 await model.File.CopyToAsync(fs);
             }
 
+            try
+            {
             using var db = Db();
 
             var spResult = await db.QueryFirstOrDefaultAsync<dynamic>(
@@ -187,6 +189,15 @@ namespace Gba.TradeLicense.Api.Controllers
                 success = true,
                 message = "Document uploaded securely"
             });
+            }
+            catch (Exception ex)
+            {
+                return BadRequest(new
+                {
+                    success = false,
+                    message = Gba.TradeLicense.Api.Services.CallerAccess.SafeDbMessage(ex, "Failed to save document record. Please try again.")
+                });
+            }
         }
 
         /* =====================================================

@@ -89,6 +89,8 @@ public class LicenceApplicationController : ControllerBase
         if (InvalidHp(dto) is string hpError)
             return BadRequest(new { Message = hpError });
 
+        try
+        {
         using var db = CreateConnection();
         if (await TraderMayNotAccess(db, id, ApplicationIdKind.Draft))
             return Forbid();
@@ -170,6 +172,11 @@ public class LicenceApplicationController : ControllerBase
         transaction.Commit();
 
         return Ok(new { Updated = true });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { Message = CallerAccess.SafeDbMessage(ex, "Failed to update application draft. Please try again.") });
+        }
     }
 
     // ================= GET BY ID =================

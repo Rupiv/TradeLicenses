@@ -59,6 +59,8 @@ public class TradeLicenceController : ControllerBase
     [HttpPost]
     public async Task<IActionResult> CreateDraft([FromBody] TradeLicenceDto dto)
     {
+        try
+        {
         var (gbaWard, gbaError) = await ApplyGbaWard(dto);
         if (gbaError != null)
             return BadRequest(new { Message = gbaError });
@@ -75,6 +77,11 @@ public class TradeLicenceController : ControllerBase
             await LicenceOwnerStore.RecordAsync(db, id, creator);
 
         return Ok(new { tradeLicenceID = id });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { Message = CallerAccess.SafeDbMessage(ex, "Failed to save applicant details. Please try again."), Debug = ex.Message });
+        }
     }
 
 
@@ -300,6 +307,8 @@ public class TradeLicenceController : ControllerBase
     [HttpPut("{id}")]
     public async Task<IActionResult> UpdateDraft(long id, [FromBody] TradeLicenceDto dto)
     {
+        try
+        {
         using var db = Db();
         if (await TraderMayNotAccessLicence(db, id))
             return Forbid();
@@ -352,6 +361,11 @@ public class TradeLicenceController : ControllerBase
             await _gba.SaveDraftLocationAsync(id, gbaWard, LoginId());
 
         return Ok(new { Updated = true });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { Message = CallerAccess.SafeDbMessage(ex, "Failed to update applicant details. Please try again.") });
+        }
     }
 
 

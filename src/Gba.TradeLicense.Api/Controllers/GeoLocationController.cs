@@ -165,6 +165,8 @@ namespace Gba.TradeLicense.Api.Controllers
             if (!ModelState.IsValid)
                 return BadRequest(ModelState);
 
+            try
+            {
             using SqlConnection con =
                 new SqlConnection(_config.GetConnectionString("Default"));
 
@@ -197,6 +199,15 @@ namespace Gba.TradeLicense.Api.Controllers
                 success = true,
                 message = "Location confirmed and saved"
             });
+            }
+            catch (Exception ex)
+            {
+                return BadRequest(new
+                {
+                    success = false,
+                    message = Gba.TradeLicense.Api.Services.CallerAccess.SafeDbMessage(ex, "Failed to save location details. Please try again.")
+                });
+            }
         }
     }
 }
